@@ -12,6 +12,8 @@
 
 **[直接下载 Mac 试用版](https://github.com/KongBai233/YingJian/releases/download/v0.6.1/YingJian-0.6.1-macOS-arm64.zip)**　·　[更新日志与校验值](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)　·　[反馈问题](https://github.com/KongBai233/YingJian/issues)
 
+[非商业使用免费](LICENSE)　·　商业使用须事先取得书面授权，请联系 [m18409351359@163.com](mailto:m18409351359@163.com)
+
 [快速开始](#快速开始)　·　[工作台](#工作台)　·　[生成式修图](#生成式修图)　·　[隐私与验证](#隐私与验证)　·　[本机构建](#本机构建)
 
 </div>
@@ -80,3 +82,9 @@ open "build/影简-Stage6B2.app"
 默认构建使用本机临时签名，未经过 Apple 公证。仓库提供完整工作台构建，内部测试用的 `--native-only` 模式依赖未随源码提供的测试文件。
 
 工作台使用 Swift 与 WebKit 构建。[原生代码](app/native)负责文件、图像和服务请求，[编辑界面](app/web)负责画布交互与参数调整。提交问题时请勿附上密钥或私人照片。
+
+## 使用许可与商业授权
+
+影简采用自定义的[非商业许可协议](LICENSE)。允许非商业使用、学习、修改和再分发。分享源码或应用时，请保留署名、版权声明和完整协议，修改版还需标明改动。
+
+收费修图、企业经营使用、销售或集成到商业产品前，请联系 [m18409351359@163.com](mailto:m18409351359@163.com) 取得书面授权。
