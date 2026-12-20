@@ -14,9 +14,9 @@ import WebKit
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
             return submenu
         }
-        let app = group("影简-Stage6B2")
-        app.addItem(withTitle: "隐藏影简-Stage6B2", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "退出影简-Stage6B2", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let app = group("影简-Stage7B1")
+        app.addItem(withTitle: "隐藏影简-Stage7B1", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "退出影简-Stage7B1", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let edit = group("编辑")
         for (label,selector,key) in [("剪切","cut:","x"),("复制","copy:","c"),
                                      ("粘贴","paste:","v"),("全选","selectAll:","a")] {
@@ -34,7 +34,7 @@ import WebKit
         do {
             home = try Stage4Data.resolve(in: support)
         } catch {
-            fail("无法使用阶段 6 批次 2 独立数据目录。请检查 YJ_DATA_HOME 与目录权限。" + error.localizedDescription)
+            fail("无法使用阶段 7 批次 1 独立数据目录。请检查 YJ_DATA_HOME 与目录权限。" + error.localizedDescription)
             return
         }
         let bridge = Bridge(index: index, directory: home)
@@ -46,7 +46,7 @@ import WebKit
                                               height: min(900,screen.height-40)),
                           styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
         window.delegate = self
-        window.title = "影简 0.6.1（阶段6批次2试用版）"
+        window.title = "影简 0.7.0（阶段7批次1试用版）"
         window.isReleasedWhenClosed = false
         window.contentMinSize = NSSize(width: 900, height: 600)
         window.contentView = view

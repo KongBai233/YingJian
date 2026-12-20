@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 out=../build
-target="$out/影简-Stage6B2.app"
+target="$out/影简-Stage7B1.app"
 if [[ -L "$out" || -L "$target" ]]; then
-    echo '阶段 6 构建目录或应用包不能是符号链接。' >&2
+    echo '阶段 7 构建目录或应用包不能是符号链接。' >&2
     exit 1
 fi
 if [[ -n "$(find web -type l -print -quit)" ]]; then
@@ -31,9 +31,14 @@ if [[ "${1:-}" != --native-only ]]; then
 fi
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.yj-build.XXXXXX")
-bundle="$stage/影简-Stage6B2.app"
+bundle="$stage/影简-Stage7B1.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
+if [[ -L ../LICENSE || ! -s ../LICENSE ]]; then
+    echo '缺少非商用许可文件 LICENSE 或存在符号链接。' >&2
+    exit 1
+fi
+cp ../LICENSE "$contents/Resources/LICENSE"
 cp native/Info.plist "$contents/"
 plutil -lint "$contents/Info.plist"
 xcrun swiftc -O -target arm64-apple-macos13 native/*.swift -o "$contents/MacOS/YingJian"

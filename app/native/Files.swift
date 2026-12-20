@@ -28,7 +28,7 @@ enum Stage4Data {
     }
 
     // Also reject paths supplied by panels or previously saved project references.
-    private static let legacy: Set<String> = ["影简", "映简", "影简-stage4", "影简-stage4-b2", "stage4b2", "影简-stage4-b3", "stage4b3", "影简-stage5-b1", "stage5b1", "影简-stage5-b2", "stage5b2", "影简-stage5-b3", "stage5b3", "影简-stage5-b3-compare", "stage5b3compare", "影简-stage6-b1", "stage6b1"]
+    private static let legacy: Set<String> = ["影简", "映简", "影简-stage4", "影简-stage4-b2", "stage4b2", "影简-stage4-b3", "stage4b3", "影简-stage5-b1", "stage5b1", "影简-stage5-b2", "stage5b2", "影简-stage5-b3", "stage5b3", "影简-stage5-b3-compare", "stage5b3compare", "影简-stage6-b1", "stage6b1", "影简-stage6-b2", "stage6b2"]
 
     static func excludeLegacy(_ url: URL) throws {
         guard url.isFileURL, !url.pathComponents.contains("..") else { throw invalid }
@@ -127,7 +127,7 @@ func validNumber(_ value: Any?) -> Bool {
 
 struct Looks {
     static func libraryDirectory(in support: URL) -> URL {
-        support.appendingPathComponent("影简-stage6-b2", isDirectory: true)
+        support.appendingPathComponent("影简-stage7-b1", isDirectory: true)
     }
 
     let directory: URL

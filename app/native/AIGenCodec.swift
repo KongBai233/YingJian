@@ -1,6 +1,6 @@
 import Foundation
 
-/// 影简 0.6.1 build 12 · 阶段 6 第二批 · 图像编辑输入校验、三协议编码、严格回包解析与用量提取。
+/// 影简 0.7.0 build 13 · 阶段 7 第一批 · 图像编辑输入校验（含有序选区、柔化、整幅保护区外）、三协议编码、严格回包解析与用量提取。
 /// 纯函数：无网络、无文件、无全局可变状态。错误统一抛 AIError，文案固定，不含用户文本、第三方原文或响应片段。
 /// 出站只读取 frame.photo / frame.mask / frame.reference、校验后的 spec 与 profile 的协议和模型；绝不读取 frame.base / frame.allowed。
 
@@ -11,6 +11,28 @@ struct AIGenSpec {
     let selection: Object
     let protection: Object
     let referenceId: String?
+    let featherPx: Int
+    let outsideProtection: Bool
+
+    init(task: String, text: String, margins: [Int], selection: Object, protection: Object, referenceId: String?,
+         featherPx: Int = 0, outsideProtection: Bool = false) {
+        self.task = task
+        self.text = text
+        self.margins = margins
+        self.selection = selection
+        self.protection = protection
+        self.referenceId = referenceId
+        self.featherPx = featherPx
+        self.outsideProtection = outsideProtection
+    }
+}
+
+/// aiPreviewMask 的草稿：只含五键，允许尚未画完的空层。
+struct AIGenMaskDraft {
+    let task: String
+    let selection, protection: Object
+    let featherPx: Int
+    let outsideProtection: Bool
 }
 
 struct AIGenBody {
@@ -29,6 +51,12 @@ enum AIGenCodec {
     private static let maxStrokes = 64
     private static let maxPoints = 4096
     private static let maxPointsPerStroke = 512
+    private static let maxOps = 80
+    private static let maxShapes = 160
+    private static let maxTotalStrokes = 128
+    private static let maxFeather = 64
+    private static let minRadius = 0.004
+    private static let maxRadius = 0.25
     private static let maxBodyBytes = 18 * 1024 * 1024
     private static let maxRequestBytes = 16 * 1024 * 1024
     private static let maxBase64 = 16 * 1024 * 1024
@@ -41,9 +69,12 @@ enum AIGenCodec {
 
     // MARK: - 对外接口
 
-    /// 精确六键。文本 NFC、单行、≤240 字符且 ≤768 B，白名单字符，拦截 URL/路径/文件名/凭据/代码/越权指令。
+    /// 原六键，另可含 featherPx、outsideProtection（缺省 0、false，显式 null 拒绝）。
+    /// 文本 NFC、单行、≤240 字符且 ≤768 B，白名单字符，拦截 URL/路径/文件名/凭据/代码/越权指令。
     static func validate(_ input: Object) throws -> AIGenSpec {
-        guard Set(input.keys) == ["task", "text", "margins", "selection", "protection", "referenceId"] else {
+        let required: Set<String> = ["task", "text", "margins", "selection", "protection", "referenceId"]
+        let keys = Set(input.keys)
+        guard required.isSubset(of: keys), keys.isSubset(of: required.union(["featherPx", "outsideProtection"])) else {
             throw invalid()
         }
         guard let task = input["task"] as? String, tasks.contains(task) else { throw invalid() }
@@ -55,10 +86,19 @@ enum AIGenCodec {
             guard let value = strictInteger(item, min: 0, max: 100) else { throw invalid() }
             margins.append(value)
         }
-        let selection = try normalizeSet(input["selection"])
-        let protection = try normalizeSet(input["protection"])
-        let points = pointCount(selection) + pointCount(protection)
-        guard points <= maxPoints else { throw invalid() }
+        var feather = 0
+        if let raw = input["featherPx"] {
+            guard let value = strictInteger(raw, min: 0, max: maxFeather) else { throw badSelection() }
+            feather = value
+        }
+        var outside = false
+        if let raw = input["outsideProtection"] {
+            guard let value = strictBool(raw) else { throw badSelection() }
+            outside = value
+        }
+        var budget = Budget()
+        let selection = try parseLayer(input["selection"], budget: &budget)
+        let protection = try parseLayer(input["protection"], budget: &budget)
 
         var reference: String?
         switch input["referenceId"] {
@@ -69,25 +109,40 @@ enum AIGenCodec {
         default: throw invalid()
         }
 
-        let selectionEmpty = selection.isEmpty
-        let protectionEmpty = protection.isEmpty
         switch task {
         case "outpaint":
-            guard margins.contains(where: { $0 > 0 }), selectionEmpty, protectionEmpty, reference == nil else { throw invalid() }
+            guard margins.contains(where: { $0 > 0 }), selection.isEmpty, protection.isEmpty, reference == nil,
+                  feather == 0, !outside else { throw invalid() }
         case "generativeRemove":
-            guard margins == [0, 0, 0, 0], reference == nil else { throw invalid() }
-            guard !selectionEmpty else { throw invalidMask() }
+            guard margins == [0, 0, 0, 0], reference == nil, !outside else { throw invalid() }
         case "changeClothes":
-            guard margins == [0, 0, 0, 0] else { throw invalid() }
-            guard !selectionEmpty else { throw invalidMask() }
-            guard reference != nil else { throw AIError("REFERENCE_INVALID", "更换服装需要先选择一张可用的参考图。") }
+            guard margins == [0, 0, 0, 0], !outside else { throw invalid() }
         default:
             guard margins == [0, 0, 0, 0] else { throw invalid() }
             guard !text.isEmpty else { throw AIError("INVALID", "背景生成需要填写画面要求。") }
-            guard !selectionEmpty || !protectionEmpty else { throw invalidMask() }
+            guard !outside || selection.isEmpty else { throw badSelection() }
         }
-        if task != "outpaint" { try checkSelection(selection, protection: protection) }
-        return AIGenSpec(task: task, text: text, margins: margins, selection: selection, protection: protection, referenceId: reference)
+        if task != "outpaint" {
+            try checkMask(task: task, selection: selection, protection: protection, outside: outside)
+            if task == "changeClothes", reference == nil {
+                throw AIError("REFERENCE_INVALID", "更换服装需要先选择一张可用的参考图。")
+            }
+        }
+        return AIGenSpec(task: task, text: text, margins: margins, selection: selection, protection: protection,
+                         referenceId: reference, featherPx: feather, outsideProtection: outside)
+    }
+
+    /// aiPreviewMask 的草稿校验：精确五键，结构、数值、层格式与限额同 validate，可接受空层与尚无效的组合。
+    static func validateMask(_ input: Object) throws -> AIGenMaskDraft {
+        guard Set(input.keys) == ["task", "selection", "protection", "featherPx", "outsideProtection"],
+              let task = input["task"] as? String, tasks.contains(task), task != "outpaint",
+              let feather = strictInteger(input["featherPx"] as Any, min: 0, max: maxFeather),
+              let outside = strictBool(input["outsideProtection"]) else { throw badSelection() }
+        var budget = Budget()
+        let selection = try parseLayer(input["selection"], budget: &budget)
+        let protection = try parseLayer(input["protection"], budget: &budget)
+        guard !outside || (task == "backgroundGen" && selection.isEmpty) else { throw badSelection() }
+        return AIGenMaskDraft(task: task, selection: selection, protection: protection, featherPx: feather, outsideProtection: outside)
     }
 
     /// 编码三协议请求体。只用 photo、mask、reference、校验后的 spec 与 profile 的 kind/model。
@@ -98,6 +153,7 @@ enum AIGenCodec {
         }
         // 对 spec 再校验一遍（幂等），防止绕过 validate 直接构造。
         let spec = try validate(specObject(spec))
+        guard spec.featherPx == frame.featherPx else { throw badFrame() }
         guard (spec.referenceId != nil) == (frame.reference != nil) else {
             throw AIError("REFERENCE_INVALID", "参考图与请求不一致。")
         }
@@ -161,7 +217,8 @@ enum AIGenCodec {
     // MARK: - 错误
 
     private static func invalid() -> AIError { AIError("INVALID", "图像请求参数不正确，请检查后重试。") }
-    private static func invalidMask() -> AIError { AIError("INVALID_MASK", "没有有效的编辑区域，或编辑区域覆盖了整幅画面，请重新选区。") }
+    private static func invalidMask(_ message: String) -> AIError { AIError("INVALID_MASK", message) }
+    private static func badSelection() -> AIError { AIError("INVALID", "选区参数无效，请检查笔划和柔化范围。") }
     private static func bad() -> AIError { AIError("BAD_RESPONSE", "图像服务的响应格式异常，已拒绝。") }
     private static func badFrame() -> AIError { AIError("INVALID", "待发送的图像不符合安全要求，已拒绝。") }
     private static func unsafeText() -> AIError {
@@ -170,16 +227,27 @@ enum AIGenCodec {
 
     // MARK: - 输入校验
 
+    /// 数值有限、非布尔、无小数部分且在范围内。不按底层存储类型判定：WebKit/JavaScriptCore 会把 JSON 的 8 存成浮点 NSNumber，8.0 合法，8.5 与 true 拒绝。
     private static func strictInteger(_ value: Any, min: Int, max: Int) -> Int? {
-        guard let number = value as? NSNumber, !(number is NSDecimalNumber) else { return nil }
-        guard CFGetTypeID(number) == CFNumberGetTypeID(), !CFNumberIsFloatType(number) else { return nil }
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID() else { return nil }
+        if number is NSDecimalNumber || CFNumberIsFloatType(number) {
+            guard let exact = finiteNumber(value), exact == exact.rounded(.towardZero),
+                  exact >= Double(min), exact <= Double(max) else { return nil }
+            return Int(exact)
+        }
         guard number.compare(NSNumber(value: min)) != .orderedAscending,
               number.compare(NSNumber(value: max)) != .orderedDescending else { return nil }
         return number.intValue
     }
 
     private static func finiteNumber(_ value: Any) -> Double? {
-        guard let number = value as? NSNumber, !(number is NSDecimalNumber), CFGetTypeID(number) == CFNumberGetTypeID() else { return nil }
+        // Foundation 的 JSONSerialization 会把 17 位等长小数读成 NSDecimalNumber；它仍是 JSON 数字，按最近的 binary64 取值（与 JS 一致）。
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID() else { return nil }
+        if let decimal = number as? NSDecimalNumber {
+            // NSDecimalNumber.doubleValue 可能与最近 binary64 差 1 ulp（会跨 1/256 像素量化边界），改用十进制文本做正确舍入。
+            guard decimal != NSDecimalNumber.notANumber, let exact = Double(decimal.stringValue), exact.isFinite else { return nil }
+            return exact
+        }
         let result = number.doubleValue
         return result.isFinite ? result : nil
     }
@@ -209,85 +277,191 @@ enum AIGenCodec {
         return true
     }
 
-    /// {} 或恰含 rects、strokes。数字有限非布尔；矩形正面积且在 0…1；笔划 r∈[0.004,0.25]，点在 0…1。空集合归一为 {}。
-    private static func normalizeSet(_ value: Any?) throws -> Object {
-        guard let object = value as? Object else { throw invalid() }
+    private static func strictBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    /// 两层合计的累计预算：先查容器与累计项数，再分配。
+    private struct Budget {
+        var shapes = 0
+        var strokes = 0
+        var points = 0
+    }
+
+    private static func parseRect(_ raw: Any?) throws -> [Double] {
+        guard let items = raw as? [Any], items.count == 4 else { throw badSelection() }
+        var numbers: [Double] = []
+        for entry in items {
+            guard let number = finiteNumber(entry) else { throw badSelection() }
+            numbers.append(number)
+        }
+        let (x, y, w, h) = (numbers[0], numbers[1], numbers[2], numbers[3])
+        // 宽高为正、右下不超过 1，且在 binary64 下右下确有增加。
+        guard x >= 0, y >= 0, w > 0, h > 0, x + w <= 1, y + h <= 1, x + w > x, y + h > y else { throw badSelection() }
+        return numbers
+    }
+
+    private static func parseStroke(_ raw: Any?, budget: inout Budget) throws -> Object {
+        guard let stroke = raw as? Object, Set(stroke.keys) == ["r", "pts"], let radiusValue = stroke["r"],
+              let radius = finiteNumber(radiusValue), radius >= minRadius, radius <= maxRadius,
+              let rawPoints = stroke["pts"] as? [Any], (1...maxPointsPerStroke).contains(rawPoints.count) else { throw badSelection() }
+        budget.points += rawPoints.count
+        guard budget.points <= maxPoints else { throw badSelection() }
+        var points: [[Double]] = []
+        for rawPoint in rawPoints {
+            guard let pair = rawPoint as? [Any], pair.count == 2, let x = finiteNumber(pair[0]), let y = finiteNumber(pair[1]),
+                  (0...1).contains(x), (0...1).contains(y) else { throw badSelection() }
+            points.append([x, y])
+        }
+        return ["r": radius, "pts": points]
+    }
+
+    /// 每层三选一：{}、旧式精确 {rects,strokes}（仅并集，空集合归一为 {}）、新式精确 {ops}（顺序即唯一顺序）。
+    private static func parseLayer(_ value: Any?, budget: inout Budget) throws -> Object {
+        guard let object = value as? Object else { throw badSelection() }
         if object.isEmpty { return [:] }
+        var layerRects = 0
+        var layerStrokes = 0
+        if object["ops"] != nil {
+            guard object.count == 1, let items = object["ops"] as? [Any], (1...maxOps).contains(items.count) else { throw badSelection() }
+            var clean: [Object] = []
+            for (index, raw) in items.enumerated() {
+                guard let item = raw as? Object, item.count == 2, let op = item["op"] as? String,
+                      op == "add" || op == "erase", index > 0 || op == "add" else { throw badSelection() }
+                budget.shapes += 1
+                guard budget.shapes <= maxShapes else { throw badSelection() }
+                if let rect = item["rect"] {
+                    layerRects += 1
+                    guard layerRects <= maxRects else { throw badSelection() }
+                    clean.append(["op": op, "rect": try parseRect(rect)])
+                } else if let stroke = item["stroke"] {
+                    layerStrokes += 1
+                    budget.strokes += 1
+                    guard layerStrokes <= maxStrokes, budget.strokes <= maxTotalStrokes else { throw badSelection() }
+                    clean.append(["op": op, "stroke": try parseStroke(stroke, budget: &budget)])
+                } else {
+                    throw badSelection()
+                }
+            }
+            return ["ops": clean]
+        }
         guard Set(object.keys) == ["rects", "strokes"], let rectItems = object["rects"] as? [Any],
-              let strokeItems = object["strokes"] as? [Any] else { throw invalid() }
-        guard rectItems.count <= maxRects, strokeItems.count <= maxStrokes else { throw invalid() }
-        var rects: [[Double]] = []
-        for item in rectItems {
-            guard let raw = item as? [Any], raw.count == 4 else { throw invalid() }
-            var numbers: [Double] = []
-            for entry in raw {
-                guard let number = finiteNumber(entry) else { throw invalid() }
-                numbers.append(number)
-            }
-            let (x, y, w, h) = (numbers[0], numbers[1], numbers[2], numbers[3])
-            guard x >= 0, y >= 0, w > 0, h > 0, x + w <= 1, y + h <= 1 else { throw invalid() }
-            rects.append(numbers)
-        }
-        var strokes: [Object] = []
-        for item in strokeItems {
-            guard let stroke = item as? Object, Set(stroke.keys) == ["r", "pts"], let radiusValue = stroke["r"],
-                  let radius = finiteNumber(radiusValue), radius >= 0.004, radius <= 0.25,
-                  let rawPoints = stroke["pts"] as? [Any], (1...maxPointsPerStroke).contains(rawPoints.count) else { throw invalid() }
-            var points: [[Double]] = []
-            for rawPoint in rawPoints {
-                guard let pair = rawPoint as? [Any], pair.count == 2, let x = finiteNumber(pair[0]), let y = finiteNumber(pair[1]),
-                      (0...1).contains(x), (0...1).contains(y) else { throw invalid() }
-                points.append([x, y])
-            }
-            strokes.append(["r": radius, "pts": points])
-        }
+              let strokeItems = object["strokes"] as? [Any] else { throw badSelection() }
+        guard rectItems.count <= maxRects, strokeItems.count <= maxStrokes else { throw badSelection() }
+        budget.shapes += rectItems.count + strokeItems.count
+        budget.strokes += strokeItems.count
+        guard budget.shapes <= maxShapes, budget.strokes <= maxTotalStrokes else { throw badSelection() }
+        let rects = try rectItems.map { try parseRect($0) }
+        let strokes = try strokeItems.map { try parseStroke($0, budget: &budget) }
         if rects.isEmpty && strokes.isEmpty { return [:] }
         return ["rects": rects, "strokes": strokes]
     }
 
-    private static func pointCount(_ set: Object) -> Int {
-        (set["strokes"] as? [Object] ?? []).reduce(0) { $0 + (($1["pts"] as? [[Double]])?.count ?? 0) }
-    }
-
     private static func specObject(_ spec: AIGenSpec) -> Object {
         ["task": spec.task, "text": spec.text, "margins": spec.margins, "selection": spec.selection,
-         "protection": spec.protection, "referenceId": spec.referenceId.map { $0 as Any } ?? NSNull()]
+         "protection": spec.protection, "referenceId": spec.referenceId.map { $0 as Any } ?? NSNull(),
+         "featherPx": spec.featherPx, "outsideProtection": spec.outsideProtection]
     }
 
-    // 矩形的覆盖关系与画布长宽比无关。笔划按短边计量，实际像素覆盖由 AIGenImage
-    // 在已知画布尺寸后复验，避免把有效的细小选区按固定网格误判为空。
-    private static func checkSelection(_ selection: Object, protection: Object) throws {
-        let selectedRects = selection["rects"] as? [[Double]] ?? []
-        let protectedRects = protection["rects"] as? [[Double]] ?? []
-        let selectedStrokes = strokes(in: selection)
-        let protectedStrokes = strokes(in: protection)
+    // MARK: - 选区的可判定性检查
+    //
+    // 这里只做与画布像素尺寸无关、且保守（可证明才拒绝）的前置判断；矩形按连续坐标，笔划按
+    // 相对短边半径的上界外框（x、y 方向实际半径均 ≤ r）。精确的像素级有效区、保护扣除与脸部锁定由 AIGenImage 复验。
+    // 最终像素规则：同一像素最后一次命中它的操作决定其值（add 写 255，erase 写 0）。
+
+    private struct LayerOp {
+        let add: Bool
+        let isRect: Bool
+        let box: [Double]
+        let radius: Double
+        let points: [[Double]]
+    }
+
+    private static func flatten(_ layer: Object) -> [LayerOp] {
+        func strokeOp(_ add: Bool, _ stroke: Object) -> LayerOp? {
+            guard let radius = stroke["r"] as? Double, let points = stroke["pts"] as? [[Double]], !points.isEmpty else { return nil }
+            let xs = points.map { $0[0] }
+            let ys = points.map { $0[1] }
+            let left = max(0, xs.min()! - radius)
+            let right = min(1, xs.max()! + radius)
+            let top = max(0, ys.min()! - radius)
+            let bottom = min(1, ys.max()! + radius)
+            return LayerOp(add: add, isRect: false, box: [left, top, right - left, bottom - top], radius: radius, points: points)
+        }
+        if let items = layer["ops"] as? [Object] {
+            return items.compactMap { item in
+                let add = item["op"] as? String == "add"
+                if let rect = item["rect"] as? [Double] { return LayerOp(add: add, isRect: true, box: rect, radius: 0, points: []) }
+                if let stroke = item["stroke"] as? Object { return strokeOp(add, stroke) }
+                return nil
+            }
+        }
+        var result: [LayerOp] = []
+        for rect in layer["rects"] as? [[Double]] ?? [] { result.append(LayerOp(add: true, isRect: true, box: rect, radius: 0, points: [])) }
+        for stroke in layer["strokes"] as? [Object] ?? [] { if let op = strokeOp(true, stroke) { result.append(op) } }
+        return result
+    }
+
+    private static func touches(_ a: [Double], _ b: [Double]) -> Bool {
+        a[0] <= b[0] + b[2] && b[0] <= a[0] + a[2] && a[1] <= b[1] + b[3] && b[1] <= a[1] + a[3]
+    }
+
+    /// 可证明最终仍被写为 255 的形状：后续没有任何擦除的外框与它相交或相切。
+    private static func solid(_ ops: [LayerOp]) -> [LayerOp] {
+        ops.enumerated().compactMap { index, op in
+            guard op.add else { return nil }
+            for later in ops[(index + 1)...] where !later.add && touches(op.box, later.box) { return nil }
+            return op
+        }
+    }
+
+    /// 可证明最终全为 0：每个 add 的外框都被其后的擦除矩形并集覆盖。
+    private static func provablyEmpty(_ ops: [LayerOp]) -> Bool {
+        guard !ops.isEmpty else { return true }
+        for (index, op) in ops.enumerated() where op.add {
+            // 笔划为闭合圆头，矩形为半开区间：外框切点处的像素可能仍保留，故带笔划的层一律交给 AIGenImage 按真实尺寸判定。
+            guard op.isRect else { return false }
+            let erasers = ops[(index + 1)...].filter { !$0.add && $0.isRect }.map { $0.box }
+            if !covered(op.box, by: erasers) { return false }
+        }
+        return true
+    }
+
+    private static func rects(_ ops: [LayerOp]) -> [[Double]] { ops.filter { $0.isRect }.map { $0.box } }
+
+    private static func checkMask(task: String, selection: Object, protection: Object, outside: Bool) throws {
+        let edit = flatten(selection)
+        let guardOps = flatten(protection)
         let canvas: [Double] = [0, 0, 1, 1]
-        if selection.isEmpty {
-            guard !covered(canvas, by: protectedRects) else { throw invalidMask() }
+        let protectionEmpty = provablyEmpty(guardOps)
+        let protectedSolid = solid(guardOps)
+        if outside {
+            guard !protectionEmpty else { throw invalidMask("请先画出需要保留的区域，再选择保护区外整幅。") }
+            guard !covered(canvas, by: rects(protectedSolid)) else { throw invalidMask("请保留部分画面或扩大选区。") }
             return
         }
-        if protection.isEmpty {
-            guard !covered(canvas, by: selectedRects) else { throw invalidMask() }
+        guard !provablyEmpty(edit) else { throw invalidMask("请先画出有效编辑区。") }
+        let editSolid = solid(edit)
+        if protectionEmpty {
+            // 换装的 M=E∖(P∪F)：整图编辑配有效人脸锁 F 时仍可能合法，是否为空由 AIGenImage 按脸部锁复验。
+            if task == "changeClothes" { return }
+            if covered(canvas, by: rects(editSolid)) {
+                throw invalidMask(task == "backgroundGen" ? "请明确选择保护区外整幅。" : "请保留部分画面或扩大选区。")
+            }
             return
         }
-        let rectsCovered = selectedRects.allSatisfy { covered($0, by: protectedRects) }
-        let strokesCovered = selectedStrokes.allSatisfy { stroke in
-            if protectedStrokes.contains(where: { $0.radius >= stroke.radius && $0.points == stroke.points }) { return true }
-            let xs = stroke.points.map { $0[0] }
-            let ys = stroke.points.map { $0[1] }
-            let left = max(0, xs.min()! - stroke.radius)
-            let right = min(1, xs.max()! + stroke.radius)
-            let top = max(0, ys.min()! - stroke.radius)
-            let bottom = min(1, ys.max()! + stroke.radius)
-            return covered([left, top, right - left, bottom - top], by: protectedRects)
+        // 两层完全相同则 E=P，M 必为空（即使含擦除，像素级也恒等）。
+        guard !NSDictionary(dictionary: selection).isEqual(to: protection) else { throw invalidMask("请保留部分画面或扩大选区。") }
+        let protectedRects = rects(protectedSolid)
+        let contained = edit.filter { $0.add }.allSatisfy { op in
+            if op.isRect { return covered(op.box, by: protectedRects) }
+            // 笔划只认同点列且半径不小于编辑笔的保护笔划（命中集合必为超集）；不用矩形外框推断，避免切点像素误拒。
+            return protectedSolid.contains { !$0.isRect && $0.radius >= op.radius && $0.points == op.points }
         }
-        guard !rectsCovered || !strokesCovered else { throw invalidMask() }
-    }
-
-    private static func strokes(in region: Object) -> [(radius: Double, points: [[Double]])] {
-        (region["strokes"] as? [Object] ?? []).compactMap {
-            guard let radius = $0["r"] as? Double, let points = $0["pts"] as? [[Double]], !points.isEmpty else { return nil }
-            return (radius, points)
+        guard !contained else { throw invalidMask("请保留部分画面或扩大选区。") }
+        if task == "backgroundGen", covered(canvas, by: rects(editSolid) + protectedRects) {
+            throw invalidMask("请明确选择保护区外整幅。")
         }
     }
 

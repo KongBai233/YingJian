@@ -3,6 +3,7 @@ import WebKit
 import UniformTypeIdentifiers
 
 enum Operation: String {
+    case aiPreviewMask
     case aiGetConfig, aiSaveProfile, aiDeleteProfile, aiSaveSecret, aiClearSecret, aiSetRouting, aiSetOffline
     case aiGrantCloudConsent, aiTestConnection, aiDetectCLI, aiLocateCLI, aiPlanCommand, aiCancelRequest, aiGetUsage
     case aiSetImageRouting, aiPickImageReference, aiClearImageReference, aiTestImage, aiGenerateImage, aiApplyImage
@@ -108,7 +109,10 @@ final class Service {
     // URLs come only from AppKit. No web-supplied path is used as a file location.
     func perform(_ op: Operation, data: Object, urls: [URL]) throws -> Object {
         if op.isAI {
-            do { return try ai.perform(op.rawValue,data:data,urls:urls) }
+            do {
+                if op == .aiPreviewMask { return try previewMask(data) }
+                return try ai.perform(op.rawValue,data:data,urls:urls)
+            }
             catch { return AIError.payload(error) }
         }
         // Cleanup must work even after the data root becomes unavailable.
@@ -247,6 +251,7 @@ final class Service {
     private var reference:ImageReference?
     private var referenceRevision = UUID()
     private var preview:ImagePreview?
+    private var maskWork:DispatchWorkItem?
     private var sendingAlert:NSAlert?
     private var sendingTicket:AITransport.Ticket?
     private let service: Service
@@ -410,6 +415,8 @@ extension Bridge {
         }
         do {
             switch op {
+            case .aiPreviewMask:
+                startMask(data,finish:finish)
             case .aiPickImageReference:
                 try pickReference(data,window:window,finish:finish)
             case .aiClearImageReference:
@@ -516,6 +523,36 @@ private struct ImageOrigin:Equatable {
     let digest:String
     let epoch:UInt64
 }
+
+extension Service {
+    // Photo queue only. This local draft has no route, upload ticket or generation consent.
+    func previewMask(_ data:Object) throws -> Object {
+        guard Set(data.keys) == ["photoId","baseIdx","projectEpoch","revision","v","pro","confirmPreview8bit","input"],
+              let revision = try? number(data["revision"],0...2147483647,"选区版本"),
+              let v = data["v"] as? [NSNumber], v.count == 10, v.allSatisfy(validNumber),
+              let pro = data["pro"] as? Object,
+              let flag = try? EditInput.flag(data["confirmPreview8bit"]),
+              let input = data["input"] as? Object else { throw AIError.invalid }
+        let binding = try ImageBinding(data)
+        let draft = try AIGenCodec.validateMask(input)
+        let old = try origin(binding)
+        let base:CGImage
+        do {
+            base = try photos.generationBase(id:binding.photo,v:v,pro:pro,confirm8bit:flag)
+        } catch let e as AIError where e.code == "CONFIRM_8BIT" {
+            throw AIError("CONFIRM_8BIT","请先确认仅在本机用 8 位副本预览选区。")
+        }
+        guard old.epoch == ai.epoch else { throw AIError.stale }
+        var result = try AIGenImage.previewMask(base:base,draft:draft)
+        try verify(old,pro:pro)
+        result["ok"] = true
+        result["photoId"] = binding.photo
+        result["baseIdx"] = binding.index
+        result["projectEpoch"] = binding.epoch
+        result["revision"] = Int(revision)
+        return result
+    }
+}
 private struct ImageReference {
     let id = UUID()
     let origin:ImageOrigin
@@ -618,7 +655,15 @@ private extension Service {
             guard let input = data["input"] as? Object else { throw AIError.invalid }
             spec = try AIGenCodec.validate(input)
         }
-        let profile = try ai.imageProfile(op.rawValue,data:data,ticket:ticket,task:spec.task)
+        // Only this one local field may be removed. Transport still checks every other key.
+        var transportData = data
+        var expectedMask:String?
+        if let raw = transportData.removeValue(forKey:"maskKey") {
+            guard op == .aiGenerateImage, spec.task != "outpaint",
+                  let key = raw as? String, ProjectDisk.isDigest(key) else { throw AIError.invalid }
+            expectedMask = key
+        }
+        let profile = try ai.imageProfile(op.rawValue,data:transportData,ticket:ticket,task:spec.task)
         let frame:AIGenFrame
         var bound:ImageOrigin?
         let pro = data["pro"] as? Object
@@ -644,13 +689,19 @@ private extension Service {
             }
             try ai.checkImage(ticket)
             frame = try AIGenImage.prepare(base:base,spec:spec,reference:ref,kind:profile.kind)
+            if let expectedMask {
+                guard frame.featherPx == spec.featherPx,
+                      AIGenImage.maskKey(width:frame.width,height:frame.height,featherPx:frame.featherPx,
+                                         allowed:frame.allowed) == expectedMask
+                else { throw AIError.stale }
+            }
             bound = old
             ticket.verifySource = { [weak self] in
                 guard let self else { throw AIError.stale }
                 try photoQueue.sync { try self.verify(old,pro:pro) }
             }
         }
-        let (result,info) = try ai.executeImage(op.rawValue,data:data,ticket:ticket,frame:frame,
+        let (result,info) = try ai.executeImage(op.rawValue,data:transportData,ticket:ticket,frame:frame,
                                                profile:profile,spec:spec,confirm:confirm)
         var value = info
         value["requestId"] = request
@@ -694,12 +745,42 @@ private final class ImageConsentDetails:NSScrollView {
     }
 }
 
+// Written on the photo queue, read only by the item's main-queue completion.
+private final class MaskReply {
+    var payload = AIError.payload(AIError.stale)
+}
+
 private extension Bridge {
+    func startMask(_ data:Object,finish:@escaping(Object)->Void) {
+        maskWork?.cancel()
+        let epoch = service.ai.epoch
+        let reply = MaskReply()
+        let work = DispatchWorkItem { [service] in
+            guard service.ai.epoch == epoch else { return }
+            do { reply.payload = try service.previewMask(data) }
+            catch { reply.payload = AIError.payload(error) }
+        }
+        // A cancelled, never-started item still settles its own WebKit request.
+        work.notify(queue:.main) { [self,service] in
+            let current = maskWork === work
+            if current { maskWork = nil }
+            guard current, self.service === service, service.ai.epoch == epoch else {
+                finish(AIError.payload(AIError.stale))
+                return
+            }
+            finish(reply.payload)
+        }
+        maskWork = work
+        queue.async(execute:work)
+    }
+
     func clearReference() {
         reference = nil
         referenceRevision = UUID()
     }
     func discardImages() {
+        maskWork?.cancel()
+        maskWork = nil
         preview = nil
         clearReference()
         if let sheet = sendingAlert?.window, let parent = sheet.sheetParent {

@@ -611,7 +611,7 @@
 
   const COORD_MODES = ['pro', 'portrait', 'layers', 'ai', 'ai-gen'];
   const COORD_MODE_NAMES = { pro: '专业', portrait: '人像精修', layers: '图层与抠图', ai: 'AI 中文指令', 'ai-gen': '生成式修图' };
-  const expandGuardOn = p => !!(p && !p.missing && !p.pending && st(p)?.pro?.expand?.enabled && COORD_MODES.includes(S.mode));
+  const expandGuardOn = p => !!(p && !p.missing && !p.pending && st(p)?.pro?.expand?.enabled && S.mode !== 'ai-gen' && COORD_MODES.includes(S.mode));
   const hpOn = p => !!(p && !p.missing && !p.pending && p.meta?.highPrecision);
   const hpGuardOn = p => hpOn(p) && ((S.mode !== 'ai-gen' && COORD_MODES.includes(S.mode)) || S.mode === 'extend');
   const guardOn = p => expandGuardOn(p) || hpGuardOn(p);
@@ -769,6 +769,8 @@
     }
     if (S.mode === 'ai-gen' && p && !p.missing && !p.pending && window.AIGenUI) {
       const mountedIdx = p.idx, history = st(p), mountedEpoch = projectGen;
+      invalidateEffect();
+      frameKey = '';
       window.AIGenUI.mount({
         panel, stage: $('stage'), photoEl: $('photo'), p,
         state: clone({ ...st(p), pro: st(p).pro || {} }),
@@ -2072,6 +2074,7 @@
   }
   async function switchProject(key){
     window.AIUI?.invalidate();
+    window.AIGenUI?.invalidate();
     await busy('正在切换工程…',async()=>{
       await tetherUI.disconnect();
       await flush();
@@ -2117,6 +2120,7 @@
             if(!op)return switchProject(recent[+b.dataset.recent].key);
             if(op==='new'||op==='open')return switchProject(op==='new'?null:undefined);
             window.AIUI?.invalidate();
+            window.AIGenUI?.invalidate();
             await busy('保存工程…',async()=>{
               await tetherUI.disconnect();
               const res=await YJ.call(op,{state:snapshot({portable:op==='portableProject'})}); if(res.cancelled)return;
@@ -2124,7 +2128,7 @@
                 projectGen++;
                 D.ready=true;D.name=res.name;D.key=res.key;written=revision;
                 printUI.update();
-                if (S.mode === 'ai') renderPanel();
+                if (S.mode === 'ai' || S.mode === 'ai-gen') renderPanel();
                 status('已另存工程');
               }
               toast('已保存 · '+res.name);
@@ -2522,6 +2526,7 @@
 
   function openAICenter() {
     window.AIUI?.invalidate();
+    window.AIGenUI?.invalidate();
     modal({title:'AI 接入中心',body:html`<div id="aiCenterContent"></div>`,cancel:'关闭',wide:true,
       onOpen:d => window.AICenter.mount(d.querySelector('#aiCenterContent'))});
   }

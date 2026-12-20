@@ -6,11 +6,11 @@
 
 离线调色与人像精修 · 中文指令 · 生成式修图 · 批量导出
 
-[![v0.6.1 预发布 · macOS 13+ · Apple Silicon · Swift 和 WebKit](docs/platform.svg)](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)
+[![v0.7.0 预发布 · macOS 13+ · Apple Silicon · Swift 和 WebKit](docs/platform.svg)](https://github.com/KongBai233/YingJian/releases/tag/v0.7.0)
 
-[![下载影简 Mac 版 ZIP 1.21 MB](docs/download.svg)](https://github.com/KongBai233/YingJian/releases/download/v0.6.1/YingJian-0.6.1-macOS-arm64.zip)
+[![下载影简 Mac 版 ZIP 1.25 MB](docs/download.svg)](https://github.com/KongBai233/YingJian/releases/download/v0.7.0/YingJian-0.7.0-macOS-arm64.zip)
 
-**[直接下载 Mac 试用版](https://github.com/KongBai233/YingJian/releases/download/v0.6.1/YingJian-0.6.1-macOS-arm64.zip)**　·　[更新日志与校验值](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)　·　[反馈问题](https://github.com/KongBai233/YingJian/issues)
+**[直接下载 Mac 试用版](https://github.com/KongBai233/YingJian/releases/download/v0.7.0/YingJian-0.7.0-macOS-arm64.zip)**　·　[更新日志与校验值](https://github.com/KongBai233/YingJian/releases/tag/v0.7.0)　·　[反馈问题](https://github.com/KongBai233/YingJian/issues)
 
 [非商业使用免费](LICENSE)　·　商业使用须事先取得书面授权，请联系 [m18409351359@163.com](mailto:m18409351359@163.com)
 
@@ -24,11 +24,13 @@
 
 ## 快速开始
 
-1. **安装**　下载上方 ZIP，解压后将 `影简-Stage6B2.app` 拖入「应用程序」。使用预编译版无需安装 Xcode。
+1. **安装**　下载上方 ZIP，解压后将 `影简-Stage7B1.app` 拖入「应用程序」。使用预编译版无需安装 Xcode。
 2. **试一次本机修图**　点「打开照片」，在左侧「AI指令」输入 `全图亮度设为25`，选择「用本地规则」，查看预览。
 3. **对比并保存**　点「对比」，左右拖动白线查看差异。满意后应用调整，从右上角「导出」保存副本。按 **⌘Z** 可撤销。
 
-> **运行要求**　Apple 芯片 Mac，macOS 13 或更高版本。0.6.1（build 12）为预发布版，采用本机临时签名，未经 Apple 公证。若系统拦截，请先核对[下载来源与 SHA-256](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)。
+> **运行要求**　Apple 芯片 Mac，macOS 13 或更高版本。0.7.0（build 13）为预发布版，采用本机临时签名，未经 Apple 公证。若系统拦截，请先核对[下载来源与 SHA-256](https://github.com/KongBai233/YingJian/releases/tag/v0.7.0)。
+>
+> **新旧版配置隔离**　0.7.0 使用独立数据目录 `~/Library/Application Support/影简-stage7-b1` 与专用钥匙串 `local.yingjian.editor.stage7b1.ai`，不会自动载入 0.3.0 至 0.6.1 的工程、设置或密钥。旧版本可以继续单独安装和使用。
 
 ## 工作台
 
@@ -53,11 +55,18 @@
 | 想做什么 | 在「生成式」中选择 | 如何开始 |
 | --- | --- | --- |
 | 横图改竖构图，补足画面边缘 | 生成式扩图 | 设置需要扩展的边缘，描述希望延续的景物 |
-| 移除画面中的杂物 | 选区消除 | 拖出编辑区，必要时补充要移除的内容 |
-| 试穿另一件衣服 | 参考图换装 | 选择衣物区域并添加服装参考图 |
-| 保留主体，更换场景 | 背景生成 | 确认主体保护范围，描述新背景 |
+| 移除画面中的杂物 | 选区消除 | 选择编辑区并保护主体，必要时补充要移除的内容 |
+| 试穿另一件衣服 | 参考图换装 | 圈选衣物并保护手与非服装区域，添加服装参考图 |
+| 保留主体，更换场景 | 背景生成 | 确认主体保护范围；整幅生成须明确勾选「保护区外整幅」 |
 
-**参考图会整张发送。** 换装需选择 JPEG 或 PNG，提交后再次生成需重新选择。背景生成可以圈选背景，整幅生成时需要先标出主体保护区。
+### 精细选区与保护
+
+- **三种选区工具**　「选区消除」「参考图换装」「背景生成」支持矩形、可调大小的圆头画笔与橡皮擦，可在编辑层、保护层上绘制或擦除多处区域。换装会自动保护检出的人脸，未检出区域请自行保护。
+- **叠加预览与草稿**　打开「显示选区叠加」可查看区外透明、保护青绿、编辑紫色、过渡琥珀。选区预览完全在本机计算，不联网、不读取密钥、不发送照片。选区草稿支持撤销、重做、清空（最多保留 160 步），不写入照片主编辑历史；切图、切工程、切任务或关闭面板会清空草稿并丢弃迟到结果。
+- **保护优先与内缩柔化**　保护区优先于编辑区。边缘柔化支持 0 至 64 像素（默认 0），只在编辑区内部向锁定边界渐变，不外溢到选区外、擦除洞或保护区。
+- **背景生成不自动全图**　只有明确勾选「保护区外整幅」才会重绘保护之外的整片背景；编辑区被擦空、撤销到空或只画了保护区时会直接提示，不会误触发全图生成。
+
+**参考图会整张发送。** 换装需选择 JPEG 或 PNG，提交后再次生成需重新选择。高位照片（HEIC、TIFF、RAW 等）的本机 8 位选区预览确认与云端生成确认彼此独立，每次生成前须重新勾选生成确认。
 
 ### 中文指令与图像生成有什么区别？
 
@@ -68,7 +77,7 @@
 - 每次启动默认离线。图像请求由原生窗口逐次确认，发送前清除照片元数据。本机代理仍可能转发请求。
 - 保护区在本机合成时生效，**不能用来遮挡不想上传的内容**。发送之前请检查照片及参考图。
 - 放弃预览不会改动当前照片。确认应用后只新增一条记录，可一步撤销。请求超时后先核对服务商用量，避免重复付费。
-- 图像接口使用本机模拟服务与合成图验证。真实商业服务的生成效果与扣费、实体相机、打印机及 macOS 13 实机兼容性仍需验证。
+- 图像接口使用本机模拟服务与合成图验证。**本版未实测真实商业云端 API、实际扣费、真实相机或打印设备、macOS 13 实机与 Photoshop 往返。**
 
 ## 本机构建
 
@@ -76,7 +85,7 @@
 
 ```bash
 bash app/build.sh
-open "build/影简-Stage6B2.app"
+open "build/影简-Stage7B1.app"
 ```
 
 默认构建使用本机临时签名，未经过 Apple 公证。仓库提供完整工作台构建，内部测试用的 `--native-only` 模式依赖未随源码提供的测试文件。

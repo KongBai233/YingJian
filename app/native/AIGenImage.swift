@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import CryptoKit
 import Vision
 import Darwin
 import zlib
@@ -16,6 +17,19 @@ struct AIGenFrame {
     let photo: AIGenPNG
     let mask: AIGenPNG
     let reference: AIGenPNG?
+    let featherPx: Int
+
+    init(width: Int, height: Int, base: Data, allowed: Data, photo: AIGenPNG,
+         mask: AIGenPNG, reference: AIGenPNG?, featherPx: Int = 0) {
+        self.width = width
+        self.height = height
+        self.base = base
+        self.allowed = allowed
+        self.photo = photo
+        self.mask = mask
+        self.reference = reference
+        self.featherPx = featherPx
+    }
 }
 
 struct AIGenResult {
@@ -25,6 +39,11 @@ struct AIGenResult {
 }
 
 enum AIGenImage {
+    // A local draft on the photo queue can overlap a previous reply on the
+    // model queue. Share one pixel budget across the two, releasing it before
+    // any bridge callback, confirmation or transport. Only leaf stages acquire
+    // this lock. Helpers (including clean and checkPNG) never re-enter it.
+    private static let pixelWork = NSLock()
     private static let mb = 1 << 20
     private static let rgb = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let info = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
@@ -59,9 +78,19 @@ enum AIGenImage {
         return BackgroundAssetRef(id:id,name:"生成结果.png",sha256:sha)
     }
 
+    // Large transient bitmaps must be released between consecutive drafts.
+    // Anonymous mappings are zero-filled and returned to the VM at last use,
+    // instead of retaining several generations in the heap's large-block cache.
+    private static func surface(_ size: Int) throws -> Data {
+        guard size >= 4*mb else { return Data(count:size) }
+        guard let p = mmap(nil,size,PROT_READ | PROT_WRITE,MAP_PRIVATE | MAP_ANON,-1,0),
+              p != MAP_FAILED else { throw tooLarge }
+        return Data(bytesNoCopy:p,count:size,deallocator:.unmap)
+    }
+
     // Only tightly packed, premultiplied sRGB buffers cross the local editing boundary.
     private static func raster(_ image: CGImage, _ w: Int, _ h: Int) throws -> Data {
-        var pixels = Data(count:w*h*4)
+        var pixels = try surface(w*h*4)
         try pixels.withUnsafeMutableBytes { p in
             guard let ctx = CGContext(data:p.baseAddress,width:w,height:h,bitsPerComponent:8,
                                       bytesPerRow:4*w,space:rgb,bitmapInfo:info) else { throw tooLarge }
@@ -145,9 +174,12 @@ enum AIGenImage {
         guard deflateInit_(&z,Z_DEFAULT_COMPRESSION,ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw bad }
         defer { deflateEnd(&z) }
         let capacity = min(limit-70,Int(compressBound(UInt(stride*h))))
-        out.count = start+capacity+16
+        let prefix = out
+        out = try surface(start+capacity+16)
+
         var row = [UInt8](repeating:0,count:stride)
         try out.withUnsafeMutableBytes { dst in
+            _ = prefix.copyBytes(to:dst)
             z.next_out = dst.bindMemory(to:UInt8.self).baseAddress! + start
             z.avail_out = UInt32(capacity)
             try pixels.withUnsafeBytes { raw in
@@ -172,12 +204,15 @@ enum AIGenImage {
             }
         }
         let n = Int(z.total_out)
-        out.replaceSubrange(offset..<offset+4,with:word(n))
-        let crc = out.withUnsafeBytes { crc32(0,$0.bindMemory(to:UInt8.self).baseAddress!+offset+4,UInt32(n+4)) }
-        out.count = start+n
-        out.append(word(Int(crc)))
-        chunk("IEND",Data(),into:&out)
-        return out
+        out.withUnsafeMutableBytes { raw in
+            let dst = raw.bindMemory(to:UInt8.self).baseAddress!
+            word(n).copyBytes(to:dst+offset,count:4)
+            let crc = crc32(0,dst+offset+4,UInt32(n+4))
+            var suffix = word(Int(crc))
+            chunk("IEND",Data(),into:&suffix)
+            suffix.copyBytes(to:dst+start+n,count:16)
+        }
+        return out.prefix(start+n+16)
     }
 
     // Post-encoding whitelist is deliberately narrower than the input grammar.
@@ -607,6 +642,8 @@ extension AIGenImage {
     }
 
     static func reference(_ url: URL) throws -> AIGenPNG {
+        pixelWork.lock()
+        defer { pixelWork.unlock() }
         do {
             let bytes = try localBytes(url)
             let size = try header(bytes,mime:nil,reference:true)
@@ -627,91 +664,132 @@ extension AIGenImage {
         let w, h: Int
         var bytes: Data
 
-        init(_ w: Int, _ h: Int, full: Bool = false) {
+        init(_ w: Int, _ h: Int) throws {
             self.w = w
             self.h = h
-            bytes = Data(repeating:full ? 255 : 0,count:w*h)
+            bytes = try surface(w*h)
         }
 
-        // A row intersects a capsule in one interval. Find a nearest centre,
-        // then binary-search both ends with the exact point-to-segment predicate.
-        private static func stroke(_ line: Brush, _ p: UnsafeMutablePointer<UInt8>, _ value: UInt8, _ w: Int, _ h: Int) {
-            let radius = line.r*Double(min(w,h)), r2 = radius*radius
-            var a = line.pts[0]
-            for b in line.pts {
-                let ax = a.x*Double(w), ay = a.y*Double(h)
-                let bx = b.x*Double(w), by = b.y*Double(h)
-                let dx = bx-ax, dy = by-ay, d2 = dx*dx+dy*dy
-                let x0 = max(0,Int(floor(min(ax,bx)-radius)))
-                let x1 = min(w,Int(ceil(max(ax,bx)+radius)))
-                let y0 = max(0,Int(floor(min(ay,by)-radius)))
-                let y1 = min(h,Int(ceil(max(ay,by)+radius)))
-                for y in y0..<y1 {
-                    let py = Double(y)+0.5-ay
-                    func inside(_ x: Int) -> Bool {
-                        let px = Double(x)+0.5-ax
-                        let t = d2 == 0 ? 0 : min(1,max(0,(px*dx+py*dy)/d2))
-                        let u = px-t*dx, v = py-t*dy
-                        return u*u+v*v <= r2
-                    }
-                    let center = ax + dx*(dy == 0 ? 0.5 : min(1,max(0,py/dy)))
-                    var mid = min(w-1,max(0,Int(floor(center))))
-                    if !inside(mid) {
-                        if mid > x0 && inside(mid-1) { mid -= 1 }
-                        else if mid+1 < x1 && inside(mid+1) { mid += 1 }
-                        else { continue }
-                    }
-                    var l = x0, r = mid
-                    while l < r {
-                        let m = (l+r)/2
-                        if inside(m) { r = m } else { l = m+1 }
-                    }
-                    let start = l
-                    l = mid
-                    r = x1
-                    while l+1 < r {
-                        let m = (l+r)/2
-                        if inside(m) { l = m } else { r = m }
-                    }
-                    memset(p+y*w+start,Int32(value),r-start)
-                }
-                a = b
+        // All coordinates are quantized once. q <= 2^21, so signed dot and
+        // cross products fit in Int64. Their squares can require 86 bits.
+        private static func q(_ t: Double, _ n: Int) -> Int64 {
+            Int64((t * Double(256*n)).rounded(.toNearestOrAwayFromZero))
+        }
+
+        private struct Point: Equatable {
+            let x, y: Int64
+            init(_ p: CGPoint, _ w: Int, _ h: Int) {
+                x = q(p.x,w)
+                y = q(p.y,h)
             }
         }
 
-        mutating func paint(_ input: Object, _ value: UInt8) throws {
-            if input.isEmpty { return }
-            guard Set(input.keys) == ["rects","strokes"], let rects = input["rects"] as? [[Any]],
-                  rects.count <= 16 else { throw maskError }
-            let lines = try Brush.strokes(input["strokes"])
-            guard lines.reduce(0,{ $0+$1.pts.count }) <= 4096, !lines.isEmpty || !rects.isEmpty else { throw maskError }
-            for raw in rects {
-                guard let r = try EditInput.box(raw), r.maxX <= 1, r.maxY <= 1 else { throw maskError }
-                box(r,value)
-            }
-            if !lines.isEmpty {
-                let shape = (w,h)
-                bytes.withUnsafeMutableBytes { raw in
-                    let p = raw.bindMemory(to:UInt8.self).baseAddress!
-                    for line in lines { Self.stroke(line,p,value,shape.0,shape.1) }
+        // A convex capsule has at most one interval per scanline. Clamp the
+        // rational centreline intersection to its endpoints, bracket it with
+        // pixel centres, and search both ends using only the exact predicate.
+        private static func segment(_ a: Point, _ b: Point, _ radius: Int64,
+                                    _ p: UnsafeMutablePointer<UInt8>, _ value: UInt8, _ w: Int, _ h: Int) {
+            let (lo,hi) = a.y <= b.y ? (a,b) : (b,a)
+            let dx = hi.x-lo.x, dy = hi.y-lo.y, length = dx*dx+dy*dy
+            let rr = radius*radius
+            let limit = UInt64(rr).multipliedFullWidth(by:UInt64(length))
+            func first(_ v: Int64) -> Int { Int(max(0,v+127)/256) }
+            let x0 = first(min(a.x,b.x)-radius), x1 = min(w,first(max(a.x,b.x)+radius+1))
+            let y0 = first(lo.y-radius), y1 = min(h,first(hi.y+radius+1))
+            guard x0 < x1, y0 < y1 else { return }
+            for y in y0..<y1 {
+                let v = Int64(256*y+128)-lo.y
+                @inline(__always) func hit(_ x: Int) -> Bool {
+                    let u = Int64(256*x+128)-lo.x
+                    let dot = u*dx+v*dy
+                    if dot <= 0 { return u*u+v*v <= rr } // Includes coincident endpoints.
+                    if dot >= length {
+                        let s = u-dx, t = v-dy
+                        return s*s+t*t <= rr
+                    }
+                    let cross = (u*dy-v*dx).magnitude
+                    return cross.multipliedFullWidth(by:cross) <= limit
                 }
+                let center = dy == 0 ? (lo.x+hi.x)/512 :
+                    (lo.x*dy+dx*min(dy,max(0,v)))/(256*dy)
+                var mid = min(x1-1,max(x0,Int(center)))
+                if !hit(mid) {
+                    if mid > x0 && hit(mid-1) { mid -= 1 }
+                    else if mid+1 < x1 && hit(mid+1) { mid += 1 }
+                    else { continue }
+                }
+                var l = x0, r = mid
+                while l < r {
+                    let m = (l+r)/2
+                    if hit(m) { r = m } else { l = m+1 }
+                }
+                let start = l
+                l = mid
+                r = x1
+                while l+1 < r {
+                    let m = (l+r)/2
+                    if hit(m) { l = m } else { r = m }
+                }
+                memset(p+y*w+start,Int32(value),r-start)
+            }
+        }
+
+        mutating func stroke(_ line: Brush, _ value: UInt8) {
+            let width = w, height = h, radius = Self.q(line.r,min(w,h))
+            bytes.withUnsafeMutableBytes { raw in
+                let pixels = raw.bindMemory(to:UInt8.self).baseAddress!
+                var a = Point(line.pts[0],width,height)
+                var previous: Point?
+                for point in line.pts.dropFirst() {
+                    let b = Point(point,width,height)
+                    if a == b { continue }
+                    // Retracing the immediately preceding segment within one
+                    // gesture cannot change its union. Never skip across ops.
+                    if b != previous { Self.segment(a,b,radius,pixels,value,width,height) }
+                    previous = a
+                    a = b
+                }
+                if previous == nil { Self.segment(a,a,radius,pixels,value,width,height) }
             }
         }
 
         mutating func box(_ r: CGRect, _ value: UInt8, protectFace: Bool = false) {
-            // Rectangles are half-open at pixel centres. For Vision, lock every touched pixel.
-            func lower(_ x: Double, _ n: Int) -> Int {
-                let a = x*Double(n)
-                return max(0,min(n,Int(protectFace ? floor(a) : ceil(a-0.5))))
+            func index(_ t: Double, _ n: Int, upper: Bool) -> Int {
+                if protectFace {
+                    let v = t*Double(n)
+                    return min(n,max(0,Int(upper ? ceil(v) : floor(v))))
+                }
+                // First pixel whose centre is >= the quantized edge.
+                return Int((Self.q(t,n)+127)/256)
             }
-            func upper(_ x: Double, _ n: Int) -> Int {
-                max(0,min(n,Int(ceil(x*Double(n)-(protectFace ? 0 : 0.5)))))
-            }
-            let left = lower(r.minX,w), right = upper(r.maxX,w)
-            let top = lower(r.minY,h), bottom = upper(r.maxY,h)
-            if left >= right || top >= bottom { return }
+            let left = index(r.minX,w,upper:false), right = index(r.maxX,w,upper:true)
+            let top = index(r.minY,h,upper:false), bottom = index(r.maxY,h,upper:true)
+            guard left < right, top < bottom else { return }
             bytes.withUnsafeMutableBytes { raw in
                 for y in top..<bottom { memset(raw.baseAddress! + y*w+left,Int32(value),right-left) }
+            }
+        }
+
+        // Only invoked on normalized layers from validateMask (including
+        // the combined point limit). Reuse the native shape decoders.
+        mutating func paint(_ input: Object) throws {
+            if input.isEmpty { return }
+            let operations: [Object]
+            if let ops = input["ops"] as? [Object] {
+                operations = ops
+            } else {
+                guard let boxes = input["rects"] as? [[Any]], let lines = input["strokes"] as? [Object]
+                else { throw AIError.invalid }
+                operations = boxes.map { ["op":"add","rect":$0] as Object }
+                           + lines.map { ["op":"add","stroke":$0] as Object }
+            }
+            for op in operations {
+                let value: UInt8 = op["op"] as? String == "add" ? 255 : 0
+                if let r = try EditInput.box(op["rect"]) {
+                    box(r,value)
+                } else if let s = op["stroke"] as? Object {
+                    stroke(try Brush.parse(s,0.004...0.25),value)
+                } else { throw AIError.invalid }
             }
         }
     }
@@ -732,18 +810,194 @@ extension AIGenImage {
         } catch { throw AIError("INVALID_MASK","无法完成人脸保护检测，请更换画面后再试。") }
     }
 
+    // Squared Euclidean distances, saturated only beyond the last transition.
+    // First solve the vertical 1-D problem, then take the lower envelope of
+    // horizontal parabolas. Include one virtual locked row/column on each side.
+    // O(W*H) time, one UInt16 plane plus O(W) scratch and a small weight LUT.
+    private struct Blend {
+        let distance: [UInt16]
+        let weights: [Double]
+
+        init(_ allowed: Data, _ w: Int, _ h: Int, _ feather: Int) {
+            guard feather > 0 else { distance = []; weights = []; return }
+            let reach = feather+1, cap = reach*reach
+            weights = (0...cap).map { d in
+                let t = min(1,max(0,(sqrt(Double(d))-0.5)/Double(feather)))
+                return t*t*(3-2*t)
+            }
+            let squares = (0...reach).map { UInt16($0*$0) }
+            var plane = [UInt16](repeating:0,count:w*h)
+            var vertical = [Int](repeating:0,count:w)
+            allowed.withUnsafeBytes { raw in
+                let a = raw.bindMemory(to:UInt8.self)
+                for i in stride(from:0,to:w*h,by:w) {
+                    for x in 0..<w {
+                        vertical[x] = a[i+x] == 0 ? 0 : min(reach,vertical[x]+1)
+                        plane[i+x] = squares[vertical[x]]
+                    }
+                }
+            }
+            var sites = [Int](repeating:0,count:w+2)
+            var starts = sites, costs = sites
+            vertical = [Int](repeating:0,count:w)
+            for i in stride(from:(h-1)*w,through:0,by:-w) {
+                var last = 0
+                sites[0] = -1
+                starts[0] = 0
+                costs[0] = 0
+                for x in 0...w {
+                    var cost = 0
+                    if x < w {
+                        vertical[x] = plane[i+x] == 0 ? 0 : min(reach,vertical[x]+1)
+                        cost = Int(min(plane[i+x],squares[vertical[x]]))
+                        if cost == cap { continue }
+                    }
+                    // First integer abscissa at which x beats the previous
+                    // site, ceil(n/d). Ignore negative starts on this row.
+                    var start = 0
+                    while true {
+                        let u = sites[last], den = 2*(x-u)
+                        let num = cost+x*x-costs[last]-u*u
+                        start = num <= 0 ? 0 : (num+den-1)/den
+                        if start > starts[last] { last += 1; break }
+                        if last == 0 { break }
+                        last -= 1
+                    }
+                    sites[last] = x
+                    starts[last] = start
+                    costs[last] = cost
+                }
+                var k = 0
+                for x in 0..<w {
+                    if k < last && starts[k+1] <= x { k += 1 }
+                    let dx = x-sites[k]
+                    plane[i+x] = UInt16(min(cap,costs[k]+dx*dx))
+                }
+            }
+            distance = plane
+        }
+
+        @inline(__always) func inside(_ i: Int) -> Double {
+            distance.isEmpty ? 1 : weights[Int(distance[i])]
+        }
+    }
+
+    private struct Selection {
+        let allowed, protected: Data
+        let message: String
+    }
+
+    // Shared by local preflight and submission. A normalized empty sequence
+    // never grants permission to invert. Invalid drafts still show protection.
+    private static func selection(_ source: CGImage, _ raw: AIGenMaskDraft) throws -> Selection {
+        let w = source.width, h = source.height
+        try checkCanvas(w,h)
+        let d = try AIGenCodec.validateMask(["task":raw.task,"selection":raw.selection,
+                                            "protection":raw.protection,"featherPx":raw.featherPx,
+                                            "outsideProtection":raw.outsideProtection])
+        var edit = try Mask(w,h), protection = try Mask(w,h)
+        do {
+            try edit.paint(d.selection)
+            try protection.paint(d.protection)
+        } catch { throw AIError.invalid }
+        if d.task == "changeClothes" {
+            let faces = try autoreleasepool { try faceBoxes(clean(source)) }
+            for r in faces { protection.box(r,255,protectFace:true) }
+        }
+        let inverse = d.outsideProtection
+        var editable = 0, unlocked = 0
+        edit.bytes.withUnsafeMutableBytes { raw in
+            protection.bytes.withUnsafeBytes { locked in
+                let e = raw.bindMemory(to:UInt8.self), p = locked.bindMemory(to:UInt8.self)
+                for i in 0..<w*h {
+                    if p[i] != 0 { e[i] = 0; continue }
+                    unlocked += 1
+                    if inverse { e[i] = 255 }
+                    if e[i] == 255 { editable += 1 }
+                }
+            }
+        }
+        let message: String
+        if inverse && unlocked == w*h {
+            edit.bytes.resetBytes(in:0..<w*h)
+            message = "请先画出有效保护区。"
+        } else if editable == 0 {
+            message = unlocked == 0 ? "保护区已覆盖全部画面，请缩小保护区。" : "请先画出有效编辑区。"
+        } else if !inverse && d.task == "backgroundGen" && editable == unlocked {
+            message = "请明确选择保护区外整幅。"
+        } else if editable == w*h || !Square(w,h).usable(edit.bytes,w,h) {
+            message = "请保留部分画面或扩大选区。"
+        } else { message = "" }
+        return Selection(allowed:edit.bytes,protected:protection.bytes,message:message)
+    }
+
+    static func maskKey(width: Int, height: Int, featherPx: Int, allowed: Data) -> String {
+        var hash = SHA256()
+        hash.update(data:word(width)+word(height)+Data([UInt8(featherPx)]))
+        hash.update(data:allowed)
+        return hash.finalize().map { String(format:"%02x",$0) }.joined()
+    }
+
+    static func previewMask(base: CGImage, draft: AIGenMaskDraft) throws -> Object {
+        pixelWork.lock()
+        defer { pixelWork.unlock() }
+        let w = base.width, h = base.height, f = draft.featherPx
+        try checkCanvas(w,h)
+        // 4 B source, 2 B masks, 2 B distance, 4 B overlay per pixel.
+        // Allow two extra full surfaces for Vision, and 128 MiB for PNG,
+        // base64 copies, line scratch and the small ImageIO round trip.
+        guard 20*w*h+128*mb <= 512*mb else { throw tooLarge }
+        let m = try selection(base,draft)
+        let valid = m.message.isEmpty
+        let key: Any = valid ? maskKey(width:w,height:h,featherPx:f,allowed:m.allowed) as Any : NSNull()
+        let overlay = try autoreleasepool { () throws -> Data in
+            let blend = Blend(m.allowed,w,h,f)
+            var pixels = try surface(4*w*h)
+            pixels.withUnsafeMutableBytes { raw in
+                m.protected.withUnsafeBytes { locked in
+                    m.allowed.withUnsafeBytes { allowed in
+                        let p = raw.bindMemory(to:UInt8.self)
+                        for i in 0..<w*h {
+                            let j = 4*i
+                            if locked[i] != 0 {
+                                p[j] = 10; p[j+1] = 126; p[j+2] = 111; p[j+3] = 152
+                            } else if allowed[i] != 0 {
+                                let weight = blend.inside(i)
+                                if weight == 1 {
+                                    p[j] = 77; p[j+1] = 39; p[j+2] = 127; p[j+3] = 136
+                                } else {
+                                    let alpha = UInt8((80+104*weight).rounded())
+                                    p[j] = alpha; p[j+1] = UInt8((Double(alpha)*0.68).rounded())
+                                    p[j+2] = alpha/8; p[j+3] = alpha
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return try png(pixels,w,h,limit:16*mb).data
+        }
+        return ["width":w,"height":h,"overlay":"data:image/png;base64,"+overlay.base64EncodedString(),
+                "valid":valid,"message":m.message,"maskKey":key]
+    }
+
     private static func framePixels(_ source: CGImage, _ spec: AIGenSpec) throws -> (Int,Int,Data,Data) {
         let sw = source.width, sh = source.height, m = spec.margins
         try checkCanvas(sw,sh)
-        guard m.count == 4, m.allSatisfy({ (0...100).contains($0) }) else { throw maskError }
+        guard m.count == 4, m.allSatisfy({ (0...100).contains($0) }) else { throw AIError.invalid }
+        // Source and clean copies, independent layers, scaled proxy, two
+        // padded surfaces, Vision or PNG decode/encode and reference.
+        guard 18*sw*sh+128*mb <= 512*mb else { throw tooLarge }
         if spec.task == "outpaint" {
-            guard spec.selection.isEmpty, spec.protection.isEmpty, m.contains(where:{ $0 > 0 }) else { throw maskError }
+            guard spec.selection.isEmpty, spec.protection.isEmpty, m.contains(where:{ $0 > 0 }),
+                  spec.featherPx == 0, !spec.outsideProtection else { throw AIError.invalid }
             func span(_ n: Int, _ pct: Int) -> Int { pct == 0 ? 0 : max(1,(n*pct+50)/100) }
             let x = span(sw,m[3]), y = span(sh,m[0])
             let w = sw+x+span(sw,m[1]), h = sh+y+span(sh,m[2])
             try checkCanvas(w,h)
+            guard 18*w*h+128*mb <= 512*mb else { throw tooLarge }
             let src = try raster(source,sw,sh)
-            var base = Data(count:w*h*4), mask = Data(repeating:255,count:w*h)
+            var base = try surface(w*h*4), mask = Data(repeating:255,count:w*h)
             src.withUnsafeBytes { s in
                 base.withUnsafeMutableBytes { d in
                     mask.withUnsafeMutableBytes { a in
@@ -757,19 +1011,12 @@ extension AIGenImage {
             }
             return (w,h,base,mask)
         }
-        let inverse = spec.task == "backgroundGen" && spec.selection.isEmpty
-        guard m.allSatisfy({ $0 == 0 }), inverse ? !spec.protection.isEmpty : !spec.selection.isEmpty else { throw maskError }
-        let base = try raster(source,sw,sh)
-        var mask = Mask(sw,sh,full:inverse)
-        do {
-            try mask.paint(spec.selection,255)
-            try mask.paint(spec.protection,0)
-        } catch { throw maskError }
-        if spec.task == "changeClothes" {
-            for box in try faceBoxes(bitmap(base,sw,sh)) { mask.box(box,0,protectFace:true) }
-        }
-        guard mask.bytes.contains(255), mask.bytes.contains(0) else { throw maskError }
-        return (sw,sh,base,mask.bytes)
+        guard m.allSatisfy({ $0 == 0 }) else { throw AIError.invalid }
+        let draft = AIGenMaskDraft(task:spec.task,selection:spec.selection,protection:spec.protection,
+                                   featherPx:spec.featherPx,outsideProtection:spec.outsideProtection)
+        let msk = try selection(source,draft)
+        guard msk.message.isEmpty else { throw AIError("INVALID_MASK",msk.message) }
+        return (sw,sh,try raster(source,sw,sh),msk.allowed)
     }
 
     private struct Square {
@@ -780,9 +1027,25 @@ extension AIGenImage {
             top = (1024-h)/2
         }
 
+        @inline(__always) func sample(_ i: Int, _ size: Int, _ span: Int) -> Int {
+            (2*i+1)*size/(2*span)
+        }
+
+        // Padding is not evidence that a downsampled edit still has a lock.
+        func usable(_ allowed: Data, _ width: Int, _ height: Int) -> Bool {
+            allowed.withUnsafeBytes { a in
+                let first = a[sample(0,height,h)*width+sample(0,width,w)]
+                for y in 0..<h {
+                    let row = sample(y,height,h)*width
+                    for x in 0..<w where a[row+sample(x,width,w)] != first { return true }
+                }
+                return false
+            }
+        }
+
         func transport(_ base: Data, _ allowed: Data, _ width: Int, _ height: Int, alpha: Bool) throws -> (AIGenPNG,AIGenPNG) {
             let small = try raster(bitmap(base,width,height),w,h)
-            var photo = Data(count:1024*1024*4), mask = Data(count:1024*1024*4)
+            var photo = try surface(1024*1024*4), mask = try surface(1024*1024*4)
             var any = false, locked = false
             small.withUnsafeBytes { src in
                 photo.withUnsafeMutableBytes { out in
@@ -796,10 +1059,10 @@ extension AIGenImage {
                     let p = raw.bindMemory(to:UInt8.self), a = data.bindMemory(to:UInt8.self)
                     for i in stride(from:3,to:p.count,by:4) { p[i] = 255 }
                     for y in 0..<h {
-                        let row = (2*y+1)*height/(2*h)*width
+                        let row = sample(y,height,h)*width
                         for x in 0..<w {
                             let i = 4*((top+y)*1024+left+x)
-                            if a[row+(2*x+1)*width/(2*w)] == 255 {
+                            if a[row+sample(x,width,w)] == 255 {
                                 any = true
                                 if alpha { p[i+3] = 0 } else { p[i] = 255; p[i+1] = 255; p[i+2] = 255 }
                             } else { locked = true }
@@ -813,6 +1076,8 @@ extension AIGenImage {
     }
 
     static func prepare(base: CGImage, spec: AIGenSpec, reference: AIGenPNG?, kind: String) throws -> AIGenFrame {
+        pixelWork.lock()
+        defer { pixelWork.unlock() }
         guard tasks.contains(spec.task), ["openaiImage","agnesImage","geminiImage"].contains(kind) else { throw AIError.invalid }
         guard (reference != nil) == (spec.referenceId != nil),
               spec.task != "changeClothes" || reference != nil,
@@ -825,7 +1090,7 @@ extension AIGenImage {
         }
         let (w,h,pixels,allowed) = try framePixels(base,spec)
         let (photo,mask) = try autoreleasepool { try Square(w,h).transport(pixels,allowed,w,h,alpha:kind == "openaiImage") }
-        return AIGenFrame(width:w,height:h,base:pixels,allowed:allowed,photo:photo,mask:mask,reference:reference)
+        return AIGenFrame(width:w,height:h,base:pixels,allowed:allowed,photo:photo,mask:mask,reference:reference,featherPx:spec.featherPx)
     }
 
     static func testFrame(kind: String) throws -> AIGenFrame {
@@ -854,13 +1119,16 @@ extension AIGenImage {
     private static func merge(_ frame: AIGenFrame, _ image: Data, _ mime: String?) throws -> Data {
         let head = try header(image,mime:mime,reference:false)
         let w = frame.width, h = frame.height, n = head.w
-        // Live pixel buffers in this scope: base, allowed, output, two response
-        // surfaces and two 1024 proxies. Encoder and previews run after this pool.
-        guard w*h*9 + n*n*8 + 8*mb <= 512*mb else { throw tooLarge }
+        // Base, allowed, output, optional distance field (11 B/px), plus
+        // one retained caller surface, two reply surfaces, proxy/encoded
+        // inputs and bounded scratch. No full-size floating point map.
+        guard w*h*15 + n*n*8 + 96*mb <= 512*mb else { throw tooLarge }
         let reply = try autoreleasepool { try raster(readImage(image,width:n,height:n),n,n) }
+        let blend = Blend(frame.allowed,w,h,frame.featherPx)
         let geometry = Square(w,h)
         let input = try raster(readImage(frame.photo.data,width:1024,height:1024),1024,1024)
-        var output = frame.base
+        var output = try surface(frame.base.count)
+        output.withUnsafeMutableBytes { dst in _ = frame.base.copyBytes(to:dst) }
         // Map final pixel centres back through the *rounded* upload rectangle.
         // Disallow padding samples even if the model returned a smaller square.
         func axis(_ count: Int, _ offset: Int, _ span: Int) throws -> [Int] {
@@ -885,20 +1153,28 @@ extension AIGenImage {
                                 if a[i] == 0 { locked = true; continue }
                                 guard a[i] == 255 else { throw maskError }
                                 let j = 4*(ys[y]*n+xs[x])
-                                // An echoed upload is not an edit, even if scaling it back
-                                // would have introduced quantization or resampling noise.
-                                if !changed, r[j+3] != 0 {
+                                let weight = blend.inside(i)
+                                let dstOffset = 4*i
+                                var local = false
+                                for c in 0..<4 {
+                                    let before = b[dstOffset+c], proposal = r[j+c]
+                                    let after: UInt8
+                                    if weight == 1 { after = proposal }
+                                    else {
+                                        let v = Double(before)+(Double(proposal)-Double(before))*weight
+                                        after = UInt8(v.rounded(.toNearestOrAwayFromZero))
+                                    }
+                                    local = local || after != before
+                                    b[dstOffset+c] = after
+                                }
+                                // A visible, quantized local change must also differ from
+                                // the upload. A resized echo alone must never pass.
+                                if !changed, local, r[j+3] != 0, b[dstOffset+3] != 0 {
                                     let u = ((2*xs[x]+1)*1024)/(2*n)
                                     let v = ((2*ys[y]+1)*1024)/(2*n)
                                     let k = 4*(v*1024+u)
-                                    var local = false, remote = false
-                                    for c in 0..<4 {
-                                        local = local || b[4*i+c] != r[j+c]
-                                        remote = remote || p[k+c] != r[j+c]
-                                    }
-                                    changed = local && remote
+                                    changed = (0..<4).contains { c in p[k+c] != r[j+c] }
                                 }
-                                for c in 0..<4 { b[4*i+c] = r[j+c] }
                             }
                         }
                     }
@@ -922,17 +1198,22 @@ extension AIGenImage {
     }
 
     static func compose(frame: AIGenFrame, image: Data, mime: String?) throws -> AIGenResult {
+        pixelWork.lock()
+        defer { pixelWork.unlock() }
         do {
             let w = frame.width, h = frame.height
             try checkCanvas(w,h)
-            guard frame.base.count == 4*w*h, frame.allowed.count == w*h,
+            guard (0...64).contains(frame.featherPx), frame.base.count == 4*w*h, frame.allowed.count == w*h,
+                  frame.mask.data.count <= mb, (frame.reference?.data.count ?? 0) <= 5*mb,
                   frame.photo.width == 1024, frame.photo.height == 1024,
                   frame.photo.data.count <= 5*mb else { throw bad }
             try checkPNG(frame.photo.data,width:1024,height:1024)
             let result = try autoreleasepool { try merge(frame,image,mime) }
             // Decoder released. Base, output, mask, one compressed stream,
             // encoder/reader scanlines, preview surfaces and two data URIs.
-            guard w*h*9+8*w+Int(compressBound(UInt(4*w*h+h)))+96*mb <= 512*mb else { throw tooLarge }
+            // Include the caller surface, a possible CFData bitmap copy,
+            // encoded inputs, two preview URIs and their transient copies.
+            guard w*h*17+8*w+Int(compressBound(UInt(4*w*h+h)))+112*mb <= 512*mb else { throw tooLarge }
             let full = try autoreleasepool { try png(result,w,h,limit:96*mb).data }
             func preview(_ pixels: Data, _ encoded: Data? = nil) throws -> String {
                 try autoreleasepool {

@@ -4,7 +4,7 @@ import Security
 
 struct AIKeychain {
     // This batch never queries the service used by the preceding build.
-    static let service = "local.yingjian.editor.stage6b2.ai"
+    static let service = "local.yingjian.editor.stage7b1.ai"
     private static let interactionLock = NSLock()
     private static let unavailable = AIError("KEYCHAIN", "无法使用本应用的钥匙串，请解锁后重试。")
     private static let invalidBinding = AIError("KEYCHAIN", "密钥与当前档案不匹配，请恢复档案后重试。")
