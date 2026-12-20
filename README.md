@@ -6,12 +6,9 @@
 
 离线调色与人像精修 · 中文指令 · 生成式修图 · 批量导出
 
-[![版本](https://img.shields.io/badge/v0.6.1-Preview-8066CC?style=flat-square&logo=github&logoColor=white)](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)
-![macOS](https://img.shields.io/badge/macOS-13%2B-363746?style=flat-square&logo=apple&logoColor=white)
-![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-arm64-167D80?style=flat-square)
-![Swift](https://img.shields.io/badge/Swift-WebKit-CE542F?style=flat-square&logo=swift&logoColor=white)
+[![v0.6.1 预发布 · macOS 13+ · Apple Silicon · Swift 和 WebKit](docs/platform.svg)](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)
 
-[![下载影简 macOS 版](https://img.shields.io/badge/Download_for_Mac-ZIP_1.21_MB-6650B7?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/KongBai233/YingJian/releases/download/v0.6.1/YingJian-0.6.1-macOS-arm64.zip)
+[![下载影简 Mac 版 ZIP 1.21 MB](docs/download.svg)](https://github.com/KongBai233/YingJian/releases/download/v0.6.1/YingJian-0.6.1-macOS-arm64.zip)
 
 **[直接下载 Mac 试用版](https://github.com/KongBai233/YingJian/releases/download/v0.6.1/YingJian-0.6.1-macOS-arm64.zip)**　·　[更新日志与校验值](https://github.com/KongBai233/YingJian/releases/tag/v0.6.1)　·　[反馈问题](https://github.com/KongBai233/YingJian/issues)
 
