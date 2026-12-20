@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>影简</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="pro.css">
+<link rel="stylesheet" href="library.css">
+<link rel="stylesheet" href="portrait.css">
+<link rel="stylesheet" href="layers.css">
+<link rel="stylesheet" href="formats.css">
+<link rel="stylesheet" href="ai_panel.css">
+<link rel="stylesheet" href="style_panel.css">
+<link rel="stylesheet" href="extend_panel.css">
+<link rel="stylesheet" href="ai_gen.css">
+<link rel="stylesheet" href="workspaces.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark" aria-hidden="true">◒</span><span>影简</span></div>
+  <button data-act="projects" id="projects">工程 ▾</button>
+  <button type="button" data-act="ai-center">AI 接入中心</button>
+  <div class="doc">
+    <div class="doc-title" id="docTitle">未打开照片</div>
+    <div class="doc-meta" id="docMeta"></div>
+  </div>
+  <span class="sp"></span>
+  <button type="button" data-act="open" title="打开照片（⌘O）">打开照片</button>
+  <div class="group" role="group" aria-label="撤销与重做">
+    <button type="button" id="undo" data-act="undo" title="撤销（⌘Z）" aria-label="撤销">↶ 撤销</button>
+    <button type="button" id="redo" data-act="redo" title="重做（⇧⌘Z）" aria-label="重做">↷ 重做</button>
+  </div>
+  <div class="seg-btns" role="group" aria-label="查看方式">
+    <button type="button" data-act="view" data-v="after" aria-pressed="true">修后</button>
+    <button type="button" data-act="view" data-v="orig" aria-pressed="false">原图</button>
+    <button type="button" data-act="view" data-v="dual" aria-pressed="false">对比</button>
+  </div>
+  <button type="button" id="exportBtn" class="main" data-act="export" title="导出副本（⌘E）">导出…</button>
+</header>
+
+<main class="app">
+  <nav id="nav" aria-label="工具">
+    <button type="button" data-act="mode" data-m="quick"><b aria-hidden="true">✦</b>快修</button>
+    <button type="button" data-act="mode" data-m="color"><b aria-hidden="true">◐</b>调色</button>
+    <button type="button" data-act="mode" data-m="pro" title="构图、色彩与细节"><b aria-hidden="true">⌗</b>专业</button>
+    <button type="button" data-act="mode" data-m="portrait" title="分人精修、特征保护与局部消除"><b aria-hidden="true">☺</b>人像</button>
+    <button type="button" data-act="mode" data-m="layers" title="局部图层、蒙版与抠图换底"><b aria-hidden="true">◰</b>图层</button>
+  <button type="button" data-act="mode" data-m="extend" title="非生成式扩图与换装选区辅助"><b aria-hidden="true">⬚</b>扩图</button>
+  <button type="button" data-act="mode" data-m="ai-gen" title="生成式扩图、消除、换装和背景"><b aria-hidden="true">✧</b>生成式</button>
+  <button type="button" data-act="mode" data-m="ai" title="中文指令修图与分步预览"><b aria-hidden="true">✎</b>AI指令</button>
+    <button type="button" data-act="mode" data-m="style" title="用自己选的样片学习和试用个人风格"><b aria-hidden="true">◈</b>风格</button>
+    <button type="button" data-act="mode" data-m="filter"><b aria-hidden="true">◫</b>滤镜</button>
+    <button type="button" data-act="mode" data-m="history"><b aria-hidden="true">≋</b>记录</button>
+  </nav>
+
+  <section class="stagewrap" aria-label="画布">
+    <div id="empty" class="empty">
+      <div class="empty-card">
+        <div class="empty-mark" aria-hidden="true">◒</div>
+        <h1>打开照片，开始修图</h1>
+        <p>支持 JPEG、PNG、HEIC、单页 RGB TIFF（含 16 位）、RAW 和 8 位 RGB PSD，可一次选择多张。照片在这台电脑上处理，原片不会被修改。</p>
+        <button type="button" class="main big" data-act="open">打开照片…</button>
+        <ol class="steps">
+          <li><b>快修</b>选一种风格，调强度</li>
+          <li><b>对比</b>拖动白线看前后差异</li>
+          <li><b>导出</b>另存原尺寸副本</li>
+        </ol>
+        <p class="tiny">快捷键：⌘O 打开 · ⌘Z 撤销 · ⇧⌘Z 重做 · ⌘E 导出 · ← → 切换照片</p>
+      </div>
+    </div>
+    <div id="stage" class="stage" hidden>
+      <div id="photo" class="photo">
+        <img id="base" alt="" draggable="false">
+        <div id="effect" class="effect stale"><canvas id="after"></canvas></div>
+        <div id="line" class="split-line" hidden></div>
+        <div id="labels" class="labels"></div>
+        <input id="split" type="range" class="compare" min="1" max="99" value="50" aria-label="移动原图与修后的分界线" hidden>
+      </div>
+    </div>
+    <div id="printStage" class="print-stage" hidden>
+      <div class="print-sheet"><img id="printImage" alt="印刷整页预览" hidden></div>
+      <p id="printHint" class="print-hint" role="status"></p>
+    </div>
+    <ul id="sourceWarnings" class="notice warn" hidden></ul>
+    <div class="stagebar">
+      <span id="hint" class="hint" aria-live="polite"></span>
+      <span id="tetherOrigin" class="tiny" hidden></span>
+      <span class="sp"></span>
+      <button type="button" id="tetherBtn" class="small ghost" data-act="mode" data-m="tether">联机</button>
+      <button type="button" id="printBtn" class="small ghost" data-act="mode" data-m="print">印刷</button>
+      <button type="button" id="srcInfo" class="small ghost srcchip" data-act="src-info" hidden></button>
+      <button type="button" id="watermarkBtn" class="small ghost" data-act="mode" data-m="watermark">水印</button>
+      <button type="button" id="hold" class="ghost small" title="按住查看原图（也可按住 \ 键）" disabled>按住看原图</button>
+    </div>
+  </section>
+
+  <aside id="panel" aria-label="调整面板"></aside>
+</main>
+
+<footer class="film" aria-label="胶片条">
+  <div class="filmbar">
+    <span id="selCount" class="muted">未勾选</span>
+    <button type="button" id="selAll" class="small ghost" data-act="select-all">全选</button>
+    <button type="button" id="selNone" class="small ghost" data-act="select-none">清除勾选</button>
+    <select id="scope" aria-label="筛选照片"><option value="all">全部照片</option><option value="edited">已编辑</option><option value="review">待检查</option><option value="failed">失败或缺失</option><option value="flag">已标记</option><option value="star">四星以上</option></select>
+    <select id="stars" aria-label="当前照片评级"><option value="0">未评级</option><option value="1">★ 1</option><option value="2">★ 2</option><option value="3">★ 3</option><option value="4">★ 4</option><option value="5">★ 5</option></select>
+    <button class="small" id="flag" data-act="flag">标记</button>
+    <button class="small" id="review" data-act="review">待检查</button>
+    <span class="sp"></span>
+    <button class="small ghost" id="saveStatus" data-act="projects">本机工程</button>
+    <button class="small" id="tasks" data-act="tasks" hidden>续做</button>
+    <button type="button" id="syncBtn" data-act="sync" disabled>同步到所选 0 张</button>
+  </div>
+  <div id="strip" class="strip" role="list" aria-label="已导入的照片"></div>
+</footer>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<dialog id="dlg" aria-labelledby="dlgTitle"></dialog>
+<dialog id="progressBox"><div class="dlg-inner"><h2 id="progressName">批量处理</h2><div class="dlg-body"><progress id="progressBar"></progress><p id="progressNote"></p></div><div class="dlg-actions"><button id="pauseWork">安全暂停</button></div></div></dialog>
+<dialog id="busy" class="busy" aria-live="assertive"><div class="spinner" aria-hidden="true"></div><span id="busyText">正在处理…</span></dialog>
+
+<script src="engine.js"></script>
+<script src="pro.js"></script>
+<script src="library.js"></script>
+<script src="match.js"></script>
+<script src="portrait.js"></script>
+<script src="layers.js"></script>
+<script src="ai_parser.js"></script>
+<script src="ai_center.js"></script>
+<script src="ai_panel.js"></script>
+<script src="ai_gen.js"></script>
+<script src="style_engine.js"></script>
+<script src="style_panel.js"></script>
+<script src="extend_panel.js"></script>
+<script src="formats.js"></script>
+<script src="watermark.js"></script>
+<script src="tether.js"></script>
+<script src="print_panel.js"></script>
+<script src="ui.js"></script>
+</body>
+</html>

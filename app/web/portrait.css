@@ -1,0 +1,29 @@
+.s3-panel{min-width:0;display:grid;gap:9px}
+.s3-panel h3{color:var(--text);margin:0 0 6px}
+.s3-actions{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0}
+.s3-tabs{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);padding:3px;border-radius:9px;background:#111116}
+.s3-tabs button{background:transparent;padding-inline:4px}
+.s3-section{min-width:0;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)}
+.s3-card,.s3-section[open]{padding-bottom:10px}
+.s3-card{padding-top:9px}
+.s3-section summary{cursor:pointer;padding:8px 0;color:var(--text);font-weight:600}
+.s3-section summary::marker{color:var(--ac)}
+.s3-note{color:var(--dim);font-size:11.5px;margin:5px 0;overflow-wrap:anywhere}
+.s3-field{display:flex;gap:7px;align-items:center;justify-content:space-between;margin:7px 0;min-width:0;color:var(--dim)}
+.s3-field input[type=checkbox]{accent-color:var(--ac2)}
+.s3-field select{min-width:0;max-width:62%;padding:3px 5px;background:#111117;border:1px solid #414050;border-radius:6px}
+.s3-slider{margin:6px 0;min-width:0}
+.s3-slider .s3-actions>label{flex:1;color:var(--text)}
+.s3-slider .num{width:56px}
+.s3-slider button{padding-inline:6px}
+.s3-unit{font-size:11px;color:var(--dim)}
+.s3-people{display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:5px;margin:8px 0}
+.s3-people button{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;padding:3px;font-size:11px}
+.s3-people img,.s3-avatar{width:100%;max-width:60px;aspect-ratio:1;object-fit:cover;border-radius:5px;background:#242430}
+.s3-avatar{display:grid;place-items:center;font-variant-numeric:tabular-nums;color:var(--dim)}
+.s3-overlay,.s3-overlay .s3-candidate,.s3-overlay canvas,.s3-hit{position:absolute;inset:0;width:100%;height:100%}
+.s3-overlay{pointer-events:none;z-index:4;overflow:hidden}
+.s3-overlay canvas{pointer-events:none}
+.s3-overlay .s3-candidate{object-fit:fill;pointer-events:none}
+.s3-hit{cursor:crosshair;pointer-events:auto;touch-action:none}
+.s3-hit:focus-visible{outline-offset:-3px}

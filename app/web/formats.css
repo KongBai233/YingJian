@@ -1,0 +1,32 @@
+/* 影简 0.5.0 · 照片来源信息、导出格式与色彩空间 */
+.srcchip{flex:0 1 auto;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-color:#45445a;color:var(--dim)}
+.srcchip.note{color:var(--ac)}
+.srcchip.warn{background:#3a2f1f;color:var(--warn);border-color:#6b5530}
+.fmt-tag{position:absolute;right:4px;top:3px;font-size:10px;line-height:15px;background:#0009;border-radius:4px;padding:0 5px;color:var(--ac);max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fmt-tag:empty{display:none}
+.fmt-tag.warn{background:#3a2f1f;color:var(--warn)}
+.notice.hp{margin:0 0 12px;background:#262236;color:#d6d4e2;font-size:12px}
+.srcinfo{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:10px 0;font-size:13px}
+.srcinfo dt{color:var(--faint);white-space:nowrap}
+.srcinfo dd{margin:0;color:var(--text);overflow-wrap:anywhere}
+.icc-pick{display:flex;flex-direction:column;gap:5px;margin:12px 0 4px}
+.icc-pick select{width:100%}
+.fmt-note{margin:8px 0 0;padding:8px 10px;border-radius:9px;font-size:12px;background:var(--panel2);color:#d6d4e2}
+.fmt-note.warn{background:#3a2f1f;color:var(--warn)}
+.ack{display:flex;gap:9px;align-items:flex-start;margin:10px 0 2px;padding:9px 11px;border-radius:10px;background:#3a2f1f;color:var(--warn);font-size:12.5px;cursor:pointer;border:1px solid #6b5530}
+.ack[hidden]{display:none}
+.ack input{margin:3px 0 0;accent-color:var(--ac2);flex:none}
+
+/* 带按钮的提示（如“重试”）允许换行，避免在窄窗口里被省略号吃掉 */
+.hint:has(button){white-space:normal;overflow:visible;line-height:1.4}
+
+.wm-fields { border:0; margin:0; padding:0; min-width:0; }
+.wm-field { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:center; gap:8px; margin:8px 0; }
+.wm-field input,.wm-field select { min-width:0; width:100%; }
+#sourceWarnings { margin:0; max-height:72px; overflow:auto; padding:4px 22px; color:var(--text); font-size:.82rem; }
+.psd-source { margin-bottom:12px; }
+.psd-source li { padding:6px 0; }
+.export-naming { margin:10px 0; }
+.export-naming summary { cursor:pointer; }
+.psd-source input[type=number] { width:4.5em; }
+#hint:has([data-act=retry-native]) { white-space:normal; overflow-wrap:anywhere; }

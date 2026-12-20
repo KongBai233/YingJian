@@ -1,0 +1,1262 @@
+import Foundation
+import ImageIO
+import CryptoKit
+import UniformTypeIdentifiers
+import zlib
+
+// ImageIO can return a partial bitmap with statusComplete. Check the original
+// container first, including on re-open for export. No image data is repaired.
+enum Container {
+    typealias Bytes = UnsafeBufferPointer<UInt8>
+
+    // Return true only for a real, parseable profile. Ignore text, EXIF thumbnails
+    // and compressed image bytes that happen to contain a profile signature.
+    @discardableResult
+    static func check(_ data: Data) throws -> Bool {
+        var profile: Data?
+        let valid = try data.withUnsafeBytes { raw -> Bool in
+            let b = raw.bindMemory(to: UInt8.self)
+            if b.starts(with: [0xff,0xd8]) { return try jpeg(b, &profile) }
+            guard b.starts(with: [137,80,78,71,13,10,26,10]) else { return false }
+            return try png(b, &profile)
+        }
+        guard valid else { throw Failure("图片损坏、不完整或格式不支持，请选择完整的单帧 JPEG 或 PNG。") }
+        guard let profile else { return false }
+        guard CGColorSpace(iccData:profile as CFData) != nil else { throw badICC }
+        return true
+    }
+
+    private static let badICC = Failure("图片内嵌的 ICC 颜色配置不完整或无法解析，请重新保存原图。")
+
+    private static func png(_ b: Bytes, _ profile: inout Data?) throws -> Bool {
+        func word(_ i: Int) -> Int {
+            let hi = Int(b[i]) * 256 + Int(b[i+1])
+            let lo = Int(b[i+2]) * 256 + Int(b[i+3])
+            return hi * 65536 + lo
+        }
+        var i = 8, imageBytes = 0, closed = false
+        while i + 12 <= b.count {
+            let n = word(i), tag = word(i+4)
+            guard n <= b.count - i - 12 else { return false }
+            let crc = crc32(0, b.baseAddress!.advanced(by:i+4), UInt32(n+4))
+            guard Int(crc) == word(i+8+n) else { return false }
+            if i == 8 && tag != 0x49484452 { return false }
+            switch tag {
+            case 0x49484452: // IHDR
+                guard i == 8, n == 13 else { return false }
+            case 0x69434350: // iCCP: keyword, NUL, method 0, zlib stream
+                let first = i+8, end = first+n
+                guard profile == nil, imageBytes == 0,
+                      let nul = b[first..<min(end,first+80)].firstIndex(of:0),
+                      nul > first, nul+2 < end, b[nul+1] == 0 else { throw badICC }
+                let stream = b.baseAddress!.advanced(by:nul+2)
+                let available = UInt(end-nul-2)
+                // Read the ICC size first. Cap expansion at the capacity of JPEG's
+                // 255 APP2 segments without reserving that much for every PNG.
+                var header = [UInt8](repeating:0,count:4), size: UInt = 4
+                guard uncompress(&header,&size,stream,available) == Z_BUF_ERROR, size == 4 else { throw badICC }
+                size = header.reduce(UInt(0)) { ($0 << 8) | UInt($1) }
+                guard (128...16_777_216).contains(size) else { throw badICC }
+                var bytes = Data(count:Int(size)), input = available
+                let status = bytes.withUnsafeMutableBytes { raw in
+                    uncompress2(raw.bindMemory(to:UInt8.self).baseAddress,&size,stream,&input)
+                }
+                guard status == Z_OK, input == available, size == bytes.count else { throw badICC }
+                profile = bytes
+            case 0x49444154: // IDAT
+                guard !closed else { return false }
+                imageBytes += n
+            case 0x49454e44: // IEND
+                return n == 0 && imageBytes > 0 && i + 12 == b.count
+            case 0x6163544c: return false // acTL (animated PNG)
+            default: if imageBytes > 0 { closed = true }
+            }
+            i += 12 + n
+        }
+        return false
+    }
+
+    private static func jpeg(_ b: Bytes, _ profile: inout Data?) throws -> Bool {
+        var chunks = [Int: Range<Int>](), total = 0
+        var i = 2, frame = false, scanned = false
+        while i < b.count {
+            guard b[i] == 0xff else { return false }
+            while i < b.count && b[i] == 0xff { i += 1 }
+            guard i < b.count else { return false }
+            let marker = b[i]
+            i += 1
+            if marker == 0xd9 { // EOI; allow trailing camera data
+                if total > 0 {
+                    guard chunks.count == total else { throw badICC }
+                    var combined = Data()
+                    for n in 1...total {
+                        guard let range = chunks[n] else { throw badICC }
+                        combined.append(contentsOf:b[range])
+                    }
+                    profile = combined
+                }
+                return scanned
+            }
+            guard marker >= 0xc0, !(0xd0...0xd8).contains(marker), i+2 <= b.count else { return false }
+            let length = Int(b[i])*256 + Int(b[i+1])
+            guard length >= 2, length <= b.count-i else { return false }
+            if (0xc0...0xcf).contains(marker) && ![0xc4,0xc8,0xcc].contains(marker) {
+                guard length >= 11, length == 8 + Int(b[i+7])*3 else { return false }
+                frame = true
+            }
+            if marker == 0xe2, b[i+2..<i+length].starts(with:"ICC_PROFILE\0".utf8) {
+                guard length > 16 else { throw badICC }
+                let index = Int(b[i+14]), count = Int(b[i+15])
+                guard index > 0, index <= count, chunks[index] == nil,
+                      total == 0 || total == count else { throw badICC }
+                total = count
+                chunks[index] = i+16..<i+length
+            }
+            // Skip whole length-prefixed segments, including embedded EXIF thumbnails.
+            guard marker == 0xda else { i += length; continue }
+            guard frame, length >= 8, length == 6 + Int(b[i+2])*2 else { return false }
+            i += length
+            var entropy = false
+            // A scan ends at an unescaped marker. Progressive images have many
+            // scans, with optional table segments before the next SOS.
+            while i < b.count {
+                if b[i] != 0xff { entropy = true; i += 1; continue }
+                let start = i
+                while i < b.count && b[i] == 0xff { i += 1 }
+                guard i < b.count else { return false }
+                if b[i] == 0 { entropy = true; i += 1; continue }
+                if (0xd0...0xd7).contains(b[i]) { i += 1; continue }
+                i = start
+                break
+            }
+            guard entropy else { return false }
+            scanned = true
+        }
+        return false
+    }
+}
+
+
+private let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+private let rgba = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+
+struct OutputOptions {
+    let watermark: Object?
+    let flattenPSD: Bool
+    init() { watermark = nil; flattenPSD = false }
+
+    init(_ data: Object) throws {
+        let raw = data["watermark"]
+        try WatermarkRender.validate(raw)
+        watermark = raw as? Object
+        flattenPSD = try EditInput.flag(data["flattenPSD"])
+        if flattenPSD && data["format"] as? String != "psd" {
+            throw Failure("只有 PSD 导出可以选择合并源图层。")
+        }
+    }
+}
+
+enum Format: String {
+    case png, jpeg, tiff16, psd
+    var type: String { self == .psd ? "com.adobe.photoshop-image" : self == .tiff16 ? UTType.tiff.identifier : (self == .png ? UTType.png.identifier : UTType.jpeg.identifier) }
+    var ext: String { self == .psd ? "psd" : self == .tiff16 ? "tiff" : (self == .png ? "png" : "jpg") }
+
+    func encode(_ image: CGImage) throws -> Data {
+        guard self != .psd else { throw Failure("PSD 必须通过图层编码器导出。") }
+        if self == .tiff16 {
+            guard image.bitsPerComponent == 16 else { throw Failure("拒绝将低精度图像包装成 16 位 TIFF。") }
+            return try HighPrecision.encodeTIFF(image)
+        }
+        let bytes = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(bytes, type as CFString, 1, nil)
+        else { throw Failure("无法创建编码器。") }
+        let options = [kCGImageDestinationLossyCompressionQuality: 0.90] as CFDictionary
+        CGImageDestinationAddImage(dst, image, self == .jpeg ? options : nil)
+        guard CGImageDestinationFinalize(dst) else { throw Failure("图片编码失败。") }
+        var output = bytes as Data
+        if self == .png, let space = image.colorSpace, space.name == CGColorSpace.adobeRGB1998 {
+            try Self.restoreAdobeProfile(&output, space)
+        }
+        return output
+    }
+
+    // ImageIO sometimes rewrites Adobe RGB (1998) as an anonymous ICC. Restore
+    // the exact target in the encoder's iCCP chunk without changing any IDAT.
+    private static func restoreAdobeProfile(_ png: inout Data, _ space: CGColorSpace) throws {
+        let error = Failure("无法写入 Adobe RGB 颜色配置。")
+        guard let profile = space.copyICCData() as Data? else { throw error }
+        var index = 8
+        while index + 12 <= png.count {
+            let size = png[index..<index+4].reduce(0) { ($0 << 8) | Int($1) }
+            guard size <= png.count-index-12 else { throw error }
+            let type = png[index+4..<index+8]
+            if type.elementsEqual("IDAT".utf8) { break }
+            if type.elementsEqual("iCCP".utf8) {
+                var n = compressBound(UInt(profile.count))
+                var compressed = Data(count:Int(n))
+                let status = profile.withUnsafeBytes { src in
+                    compressed.withUnsafeMutableBytes { dst in
+                        compress2(dst.bindMemory(to:UInt8.self).baseAddress, &n,
+                                  src.bindMemory(to:UInt8.self).baseAddress, UInt(src.count), Z_DEFAULT_COMPRESSION)
+                    }
+                }
+                guard status == Z_OK else { throw error }
+                var body = Data("iCCPAdobe RGB (1998)\0\0".utf8)
+                body.append(compressed.prefix(Int(n)))
+                let checksum = body.withUnsafeBytes { crc32(0,$0.bindMemory(to:UInt8.self).baseAddress,UInt32($0.count)) }
+                var length = UInt32(body.count-4).bigEndian
+                var crc = UInt32(checksum).bigEndian
+                var chunk = withUnsafeBytes(of:&length) { Data($0) }
+                chunk.append(body)
+                withUnsafeBytes(of:&crc) { chunk.append(contentsOf:$0) }
+                png.replaceSubrange(index..<index+12+size,with:chunk)
+                return
+            }
+            index += size+12
+        }
+        throw error
+    }
+
+    // width/height are the rendered size: crop and quarter turns change it.
+    func verify(_ url: URL, expected: Data, width: Int, height: Int, color: ExportColor = .standard) throws {
+        guard try Local.read(url, limit: expected.count) == expected else {
+            throw Failure("成片与编码内容不同，已取消写入。")
+        }
+        if self == .psd {
+            let document = try PSDCodec.decode(expected)
+            guard document.width == width, document.height == height, !document.layers.isEmpty,
+                  let profile = document.icc, profile == CGColorSpace(name:color.space)?.copyICCData() as Data?
+            else { throw Failure("PSD 画布、图层或颜色配置校验失败。") }
+        }
+        let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetType(src) as String? == type,
+              let image = CGImageSourceCreateImageAtIndex(src, 0, opts),
+              CGImageSourceGetStatusAtIndex(src, 0) == .statusComplete,
+              image.width == width, image.height == height,
+              image.bitsPerComponent == (self == .tiff16 ? 16 : 8),
+              let actual = image.colorSpace, actual.model == .rgb,
+              let target = CGColorSpace(name:color.space), target.model == .rgb,
+              let actualICC = actual.copyICCData() as Data?, let targetICC = target.copyICCData() as Data?,
+              !actualICC.isEmpty, actualICC == targetICC else { throw Failure("成片校验失败。") }
+    }
+}
+
+private func bitmap(_ image: CGImage, width: Int, height: Int) throws -> CGContext {
+    guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                              bytesPerRow: width * 4, space: srgb, bitmapInfo: rgba)
+    else { throw Failure("内存不足，无法生成图像。") }
+    ctx.interpolationQuality = .high
+    ctx.setBlendMode(.copy)
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx
+}
+
+func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
+
+private let dataPrefix = "data:image/png;base64,"
+
+private struct Original {
+    let input: MainImage
+    var source: CGImageSource { input.source }
+    let width, height: Int
+    let sha256: String
+    let isPNG: Bool
+
+    func document(_ pro: Any?) throws -> PSDDocument? {
+        guard let edits = try PSDLayerEdit.parse((pro as? Object)?["psdLayers"]) else { return input.psd }
+        guard let doc = input.psd, doc.layers.count == edits.count else {
+            throw Failure("仅 PSD 原片可编辑源层，且必须保留全部源图层。")
+        }
+        let layers = try edits.map { edit -> PSDLayer in
+            guard let l = doc.layers.first(where: { $0.id == edit.id }) else {
+                throw Failure("PSD 图层与原片不匹配，请重开工程。")
+            }
+            return PSDLayer(id:l.id,name:l.name,x:l.x,y:l.y,width:l.width,height:l.height,
+                            visible:edit.visible,opacity:edit.opacity,blend:l.blend,rgba:l.rgba)
+        }
+        return PSDDocument(width:doc.width,height:doc.height,layers:layers,icc:doc.icc,warnings:doc.warnings)
+    }
+
+    init(_ url: URL, auxiliary: Bool = false) throws {
+        let data = try Local.read(url, limit: 128 * 1024 * 1024)
+        input = try MainImage(data, pathExtension: url.pathExtension)
+        guard !auxiliary || ["png","jpeg"].contains(input.kind) else { throw Failure("参考图和背景仅支持 JPEG 或 PNG。") }
+        width = input.width
+        height = input.height
+        sha256 = hex(SHA256.hash(data: data))
+        isPNG = input.kind == "png" || input.psd != nil
+    }
+
+    // Upright 8-bit sRGB premultiplied RGBA. With no downsample, ImageIO applies
+    // EXIF rotation/mirroring at full size. Every adjustment runs after this.
+    func upright(limit: Int? = nil, document: PSDDocument? = nil) throws -> CGImage {
+        if let doc = document ?? input.psd {
+            let image = try PSDCodec.composite(doc)
+            let scale = min(1,Double(limit ?? max(width,height))/Double(max(width,height)))
+            guard let output = try bitmap(image,width:max(1,Int((Double(width)*scale).rounded())),
+                                          height:max(1,Int((Double(height)*scale).rounded()))).makeImage()
+            else { throw Failure("生成 PSD 合成图失败。") }
+            return output
+        }
+        if input.precise {
+            guard limit == 1600 else { throw Failure("高精度原片不能使用低精度导出路径。") }
+            let preview = try Pro.precise(input.decoded(), v: Array(repeating:0,count:10),
+                                          pro:nil, output:"srgb", preview:true)
+            return try preview.quantized(space:srgb)
+        }
+        let edge = min(limit ?? Int.max, max(width,height))
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: edge,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              max(image.width,image.height) <= edge,
+              limit != nil || (image.width == width && image.height == height)
+        else { throw Failure("图像解码失败或尺寸异常。") }
+        guard let result = try bitmap(image, width: image.width, height: image.height).makeImage()
+        else { throw Failure("无法生成图像。") }
+        return result
+    }
+
+    // Budget is charged only after the original passed every check and both images encoded.
+    func preview(id: String, name: String, remaining: inout Int, overflow: Error) throws -> Object {
+        let image: CGImage
+        let preciseAlpha: Bool
+        if input.precise {
+            let decoded = try input.decoded()
+            preciseAlpha = try decoded.hasTransparency()
+            let preview = try Pro.precise(decoded, v:Array(repeating:0,count:10), pro:nil, output:"srgb", preview:true)
+            image = try preview.quantized(space:srgb)
+        } else {
+            preciseAlpha = false
+            image = try upright(limit:1600)
+        }
+        let k = min(1.0, 192.0 / Double(max(image.width, image.height)))
+        let ctx = try bitmap(image, width: max(1,Int((Double(image.width)*k).rounded())),
+                             height: max(1,Int((Double(image.height)*k).rounded())))
+        guard let small = ctx.makeImage() else { throw Failure("无法生成缩略图。") }
+        let src = try Format.png.encode(image), thumb = try Format.png.encode(small)
+        guard src.count + thumb.count <= remaining else { throw overflow }
+        remaining -= src.count + thumb.count
+        // 0.3.0: hasAlpha is a real pixel scan (any pixel with alpha < 255). For PNGs larger
+        // than the 1600 px preview, fall back to a full-size scan so sparse translucent pixels
+        // are never averaged away into false-opaque previews.
+        let hasAlpha: Bool
+        if !isPNG {
+            hasAlpha = preciseAlpha
+        } else if Original.hasTranslucentPixels(image) {
+            hasAlpha = true
+        } else if max(width, height) > 1600 {
+            hasAlpha = autoreleasepool {
+                (try? upright()).map(Original.hasTranslucentPixels) ?? false
+            }
+        } else {
+            hasAlpha = false
+        }
+        return input.info.merging(["id": id, "name": name, "width": width, "height": height,
+                "hasAlpha": hasAlpha,
+                "src": dataPrefix + src.base64EncodedString(),
+                "thumb": dataPrefix + thumb.base64EncodedString()]) { _, new in new }
+    }
+
+    /// True when any decoded pixel has alpha < 255. Reads straight-alpha RGBA.
+    static func hasTranslucentPixels(_ image: CGImage) -> Bool {
+        guard image.alphaInfo != .none else { return false }
+        let w = image.width, h = image.height
+        var buffer = [UInt8](repeating: 0, count: w * h * 4)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: &buffer, width: w, height: h,
+                                  bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        else { return false }
+        ctx.setBlendMode(.copy)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        for i in stride(from: 0, to: buffer.count, by: 4) where buffer[i + 3] < 255 {
+            return true
+        }
+        return false
+    }
+}
+
+/// One encoded full-size result. Nothing is written yet.
+struct Rendered {
+    let data: Data
+    let width, height: Int
+    let stem: String      // display name without extension, never a path
+    let name: String      // display name used in messages
+    let sha256: String    // original content fingerprint
+}
+
+private func displayName(_ raw: String?, fallback url: URL) -> String {
+    // A project may carry a name. Keep only the last component so it is never a path.
+    let name = (raw.flatMap { $0.split(separator: "/").last.map(String.init) } ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty || name == "." || name == ".." ? url.lastPathComponent : name
+}
+
+// Accessed exclusively on the bridge's serial worker. Only opaque session IDs cross to JS.
+final class Photos {
+    private struct Entry { var url: URL; var sha256: String; var name: String; var hasAlpha: Bool? = nil; var precision: MainImage.Precision? = nil }
+    private var files: [String: Entry] = [:]
+    private var projectFingerprints: [(id: String, sha256: String)] = []
+    private var unavailable: [String: String] = [:]
+    private var cache: [(id: String, sha256: String, image: CGImage)] = [] // last few 1600 px bases
+    private var portraitCache: [(id: String, sha256: String, analysis: PortraitAnalysis)] = []
+    private static let cacheLimit = 3
+    private static let portraitCacheLimit = 6
+
+    // MARK: Open and deduplicate
+
+    func open(_ urls: [URL], reference: Bool, expectedDigest: String? = nil) -> Object {
+        var photos = [Object](), errors = [String](), duplicates = [Object]()
+        var known = [String: String]() // sha256 -> id, including this batch
+        if !reference {
+            // Project order wins, even for deferred previews and unavailable originals.
+            for row in projectFingerprints where known[row.sha256] == nil {
+                known[row.sha256] = row.id
+            }
+            for (id, entry) in files where known[entry.sha256] == nil {
+                known[entry.sha256] = id
+            }
+        }
+        var remaining = 96 * 1024 * 1024
+        for url in urls {
+            autoreleasepool {
+                let name = url.lastPathComponent
+                do {
+                    let original = try Original(url, auxiliary: reference)
+                    if let expectedDigest, original.sha256 != expectedDigest {
+                        throw Failure("已保存的原件内容变化，拒绝导入。")
+                    }
+                    if !reference, let existing = known[original.sha256] {
+                        duplicates.append(["id": existing, "name": name])
+                        return
+                    }
+                    let id = UUID().uuidString
+                    let item = try original.preview(id: id, name: name, remaining: &remaining,
+                                                    overflow: Failure("本批预览过大，请分批打开。"))
+                    photos.append(item)
+                    if !reference {
+                        files[id] = Entry(url: url, sha256: original.sha256, name: name,
+                                          hasAlpha: item["hasAlpha"] as? Bool, precision: original.input.precision)
+                        known[original.sha256] = id
+                    }
+                } catch { errors.append("\(name) · \(error.localizedDescription)") }
+            }
+        }
+        return ["photos": photos, "errors": errors, "duplicates": duplicates]
+    }
+
+    // MARK: Project integration (Project.swift owns storage and relinking UI)
+
+    func projectSource(_ id: String) -> ProjectSource? {
+        guard let entry = files[id] else { return nil }
+        return ProjectSource(url: entry.url, sha256: entry.sha256, name: entry.name)
+    }
+
+    func setProjectFingerprints(_ fingerprints: [(id: String, sha256: String)]) {
+        // Retire only rows removed by this save. Other imports may still be unsaved.
+        let retained = Set(fingerprints.map(\.id))
+        for row in projectFingerprints where !retained.contains(row.id) {
+            files[row.id] = nil
+            unavailable[row.id] = nil
+            clearPreviewCaches(row.id)
+        }
+        projectFingerprints = fingerprints
+    }
+
+    func replaceProjectSources(_ sources: [String: ProjectSource], unavailable: [String: String] = [:],
+                               fingerprints: [(id: String, sha256: String)] = []) {
+        projectFingerprints = fingerprints
+        self.unavailable = unavailable
+        files = sources.mapValues(Self.entry)
+        cache.removeAll()
+        portraitCache.removeAll()
+    }
+
+    func setProjectSource(_ source: ProjectSource, id: String) {
+        unavailable[id] = nil
+        files[id] = Self.entry(source)
+        clearPreviewCaches(id)
+    }
+
+    func setProjectUnavailable(_ reason: String, id: String) {
+        files[id] = nil
+        unavailable[id] = reason
+        clearPreviewCaches(id)
+    }
+
+    func unavailableReason(_ id: String) -> String {
+        unavailable[id] ?? "照片未打开，请重新选择。"
+    }
+
+    func isProjectUnavailable(_ id: String) -> Bool { unavailable[id] != nil }
+
+    private func clearPreviewCaches(_ id: String) {
+        cache.removeAll { $0.id == id }
+        portraitCache.removeAll { $0.id == id }
+    }
+
+    private static func entry(_ source: ProjectSource) -> Entry {
+        Entry(url: source.url, sha256: source.sha256.lowercased(),
+              name: displayName(source.name, fallback: source.url))
+    }
+
+    /// Read-only: validates container and fingerprint before any preview. Registers nothing.
+    func projectPreview(_ source: ProjectSource, id: String, name: String,
+                        remaining: inout Int) throws -> Object {
+        let original = try Original(source.url)
+        guard original.sha256 == source.sha256.lowercased() else {
+            throw Failure("原片内容与工程记录不一致，请重新定位。")
+        }
+        let item = try original.preview(id: id, name: name, remaining: &remaining, overflow: ProjectPreviewLimit())
+        if var existing = files[id], existing.sha256 == original.sha256 {
+            existing.hasAlpha = item["hasAlpha"] as? Bool
+            existing.precision = original.input.precision
+            files[id] = existing
+        }
+        return item
+    }
+
+    // MARK: Backgrounds — registration belongs to this project, not the photo list.
+
+    private var backgrounds: [String: ProjectSource] = [:]
+    // Single-flight Bridge may roll back only its most recent undelivered registration.
+    private var pendingGeneration: (asset:Object, url:URL, dev:dev_t, ino:ino_t)?
+    private var backgroundCache: [(id: String, sha256: String, image: CGImage)] = []
+
+    func backgroundSource(_ id: String) -> ProjectSource? { backgrounds[id] }
+
+    func replaceBackgroundSources(_ sources: [String: ProjectSource]) {
+        pendingGeneration = nil
+        backgrounds = sources
+        backgroundCache.removeAll()
+    }
+
+    func setBackgroundSource(_ source: ProjectSource, id: String) {
+        if pendingGeneration?.asset["id"] as? String == id { pendingGeneration = nil }
+        backgrounds[id] = source
+        backgroundCache.removeAll { $0.id == id }
+    }
+
+    private func asset(_ original: Original, id: String, name: String) throws -> Object {
+        guard !id.isEmpty, id.utf8.count <= 128, !name.trimmingCharacters(in: .whitespaces).isEmpty,
+              name.utf8.count <= 256, name != ".", name != "..",
+              name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)) == nil
+        else { throw Failure("背景图片名称不合法，请使用不含路径的简短名称。") }
+        let thumb = try Format.png.encode(original.upright(limit: 192))
+        return ["id": id, "name": name, "sha256": original.sha256,
+                "width": original.width, "height": original.height,
+                "thumb": dataPrefix + thumb.base64EncodedString()]
+    }
+
+    func openBackground(_ url: URL) throws -> Object {
+        let original = try Original(url, auxiliary:true)
+        let id = "bg-" + UUID().uuidString
+        let result = try asset(original, id: id, name: url.lastPathComponent)
+        setBackgroundSource(ProjectSource(url: url, sha256: original.sha256, name: url.lastPathComponent), id: id)
+        return ["asset": result]
+    }
+
+    // Also accepts extensionless portable assets. Never register before the project commits.
+    func verifyBackground(_ source: ProjectSource, id: String, name: String) throws -> Object {
+        let original = try Original(source.url, auxiliary:true)
+        guard original.sha256 == source.sha256 else {
+            throw Failure("背景图片内容与工程记录不一致，请重新选择原背景图。")
+        }
+        return try asset(original, id: id, name: name)
+    }
+
+    // Re-read the container even on cache hits. Decode the same verified bytes on a miss.
+    private func checkedBackground(_ ref: BackgroundAssetRef, outfit: Bool = false) throws -> Original {
+        guard let source = backgrounds[ref.id], source.sha256 == ref.sha256,
+              let original = try? Original(source.url, auxiliary:true), original.sha256 == ref.sha256 else {
+            if outfit {
+                throw Failure("换装参考图「\(ref.name)」缺失或内容已变更，请重新定位参考图或关闭换装层后再导出。")
+            }
+            throw Failure("背景图片「\(ref.name)」缺失或内容已变更，请重新定位背景图或改用纯色/透明底后再导出。")
+        }
+        return original
+    }
+
+    private func watermarkImage(_ settings: Any?) throws -> CGImage? {
+        guard let ref = try Pro.watermarkAsset(settings) else { return nil }
+        do { return try checkedBackground(ref).input.decoded() }
+        catch { throw Failure("图片水印「\(ref.name)」缺失、损坏或内容已变更，请重新定位。") }
+    }
+
+    func validateReuse(id: String, pro: Any?, watermark: Any? = nil) throws {
+        if let g = try generatedBase(id,pro) {
+            return try g.photos.validateReuse(id:id,pro:g.pro,watermark:watermark)
+        }
+        _ = try verified(id).1.document(pro)
+        try checkReusedBackground(pro)
+        _ = try watermarkImage(watermark)
+    }
+
+    func checkReusedBackground(_ pro: Any?) throws {
+        if let ref = try Pro.backgroundAsset(pro) { _ = try checkedBackground(ref) }
+        if let ref = try Pro.outfitAsset(pro) { _ = try checkedBackground(ref, outfit: true) }
+    }
+
+    private struct PreviewBackground {
+        var image: CGImage?
+        var outfit: CGImage?
+        var missing: Object?
+        var outfitMissing: Object?
+        var hasMissing: Bool { missing != nil || outfitMissing != nil }
+
+        func annotate(_ payload: Object) -> Object {
+            guard hasMissing else { return payload }
+            var result = payload
+            result["bgMissing"] = true
+            result["bgMissingAsset"] = missing ?? outfitMissing
+            if let outfitMissing {
+                result["outfitMissing"] = true
+                result["outfitMissingAsset"] = outfitMissing
+            }
+            if let missing, let outfitMissing,
+               missing["id"] as? String != outfitMissing["id"] as? String {
+                result["missingAssets"] = [missing, outfitMissing]
+            }
+            return result
+        }
+    }
+
+    private func loadPreviewAsset(_ ref: BackgroundAssetRef, outfit: Bool) -> (CGImage?, Object?) {
+        do {
+            let original = try checkedBackground(ref, outfit: outfit)
+            if let hit = backgroundCache.firstIndex(where: { $0.id == ref.id && $0.sha256 == ref.sha256 }) {
+                let entry = backgroundCache.remove(at: hit)
+                backgroundCache.append(entry)
+                return (entry.image, nil)
+            }
+            let image = try original.upright(limit: 1600)
+            backgroundCache.append((ref.id, ref.sha256, image))
+            if backgroundCache.count > Self.cacheLimit { backgroundCache.removeFirst() }
+            return (image, nil)
+        } catch {
+            backgroundCache.removeAll { $0.id == ref.id }
+            return (nil, ["id": ref.id, "name": ref.name, "sha256": ref.sha256,
+                          "reason": error.localizedDescription])
+        }
+    }
+
+    private func previewBackground(_ pro: Any?) throws -> PreviewBackground {
+        // Invalid recipes must fail validation, never be presented as missing files.
+        let bgRef = try Pro.backgroundAsset(pro)
+        let outfitRef = try Pro.outfitAsset(pro)
+        var result = PreviewBackground()
+        if let bgRef { (result.image, result.missing) = loadPreviewAsset(bgRef, outfit: false) }
+        if let outfitRef { (result.outfit, result.outfitMissing) = loadPreviewAsset(outfitRef, outfit: true) }
+        return result
+    }
+
+    // MARK: Professional preview
+
+    private func verified(_ id: String) throws -> (Entry, Original) {
+        guard let entry = files[id] else { throw Failure(unavailableReason(id)) }
+        let original: Original
+        do { original = try Original(entry.url) }
+        catch { throw Failure("\(entry.name) · 找不到可用原片，请重新定位。（\(error.localizedDescription)）") }
+        guard original.sha256 == entry.sha256 else { throw Failure("\(entry.name) · 原片已变更，请重新定位或重新打开。") }
+        return (entry, original)
+    }
+
+    private func previewBase(_ id: String) throws -> CGImage {
+        let base: CGImage
+        if let hit = cache.firstIndex(where: { $0.id == id && $0.sha256 == files[id]?.sha256 }) {
+            let item = cache.remove(at: hit)
+            cache.append(item)
+            base = item.image
+        } else {
+            let (entry, original) = try verified(id)
+            base = try original.upright(limit: 1600)
+            cache.removeAll { $0.id == id }
+            cache.append((id, entry.sha256, base))
+            if cache.count > Self.cacheLimit { cache.removeFirst() }
+        }
+        return base
+    }
+
+    private func sourcePrecision(_ id: String) throws -> MainImage.Precision {
+        if let value = files[id]?.precision { return value }
+        let value = try verified(id).1.input.precision
+        files[id]?.precision = value
+        return value
+    }
+
+    func highPrecision(_ id: String) throws -> Bool {
+        try sourcePrecision(id) == .high
+    }
+
+    func needs8BitConfirmation(_ id: String) throws -> Bool {
+        try sourcePrecision(id).needs8BitConfirmation
+    }
+
+    // PSD visibility and order change the actual analysis input. Do not reuse a
+    // different layer combination through the original-id portrait cache.
+    private func analysisForEdit(_ id: String, base: CGImage, pro: Any?) throws -> PortraitAnalysis {
+        if (pro as? Object)?["psdLayers"] != nil { return PortraitVision.analyze(base) }
+        return try portraitAnalysis(for:id, image:base)
+    }
+
+    private func editedPreviewBase(id: String, pro: Any?) throws -> CGImage {
+        guard (pro as? Object)?["psdLayers"] != nil else { return try previewBase(id) }
+        let original = try verified(id).1
+        return try original.upright(limit:1600, document:original.document(pro))
+    }
+
+    private func preciseBase(_ original: Original, document: PSDDocument?, v: Any?, pro: Any?,
+                             output: String, preview: Bool) throws -> CGImage {
+        var edits = pro as? Object
+        edits?.removeValue(forKey:"psdLayers")
+        let base = try document.map(PSDCodec.composite) ?? original.input.decoded()
+        return try Pro.precise(base,v:v,pro:edits as Any? ?? pro,output:output,preview:preview)
+    }
+
+    func preview(id: String, v: Any?, pro: Any?, watermark: Any? = nil, icc: String = "srgb",
+                 format: String? = nil, bg: RGBColor? = nil, flattenPSD: Bool = false) throws -> Object {
+        if let g = try generatedBase(id,pro) {
+            return try g.photos.preview(id:id,v:v,pro:g.pro,watermark:watermark,icc:icc,
+                                        format:format,bg:bg,flattenPSD:flattenPSD)
+        }
+        if flattenPSD && format != "psd" { throw Failure("只有 PSD 预览可以选择合并源图层。") }
+        let color = try ExportColor(["icc":icc])
+        if let format, Format(rawValue:format) == nil { throw Failure("导出格式无效。") }
+        try WatermarkRender.validate(watermark)
+        let asset = try watermarkImage(watermark)
+        let jpeg = format == "jpeg" && bg != nil
+        func payload(_ image: CGImage) throws -> Object {
+            let scaled: CGImage
+            let edge = max(image.width,image.height)
+            if edge > 1600 || format == "psd" {
+                // PSD composites are straight RGBA in the target ICC, even at proxy size.
+                let k = min(1,1600.0/Double(edge))
+                guard let small = try bitmap(image,width:max(1,Int((Double(image.width)*k).rounded())),
+                                             height:max(1,Int((Double(image.height)*k).rounded()))).makeImage()
+                else { throw Failure("无法缩放预览。") }
+                scaled = small
+            } else { scaled = image }
+            let png = try Format.png.encode(scaled)
+            guard png.count <= 16*1024*1024 else { throw Failure("预览图超过 16 MiB。") }
+            return ["src":dataPrefix + png.base64EncodedString(),"width":scaled.width,"height":scaled.height]
+        }
+        func composite(_ doc: PSDDocument) throws -> CGImage {
+            let output = try preparedPSD(doc,mark:watermark as? Object,asset:asset)
+            return try PSDCodec.previewComposite(output,output:color.icc)
+        }
+        // Unsupported layer edits still get a live preview. Only export requires consent to flatten.
+        if format == "psd", !flattenPSD, try Pro.preservesLayers(v:v,pro:pro),
+           let doc = try verified(id).1.document(pro) {
+            return try payload(composite(doc))
+        }
+        func finish(_ image: CGImage) throws -> Object {
+            if format == "psd" {
+                let pixels = try image.bitsPerComponent == 8 ? image :
+                    image.quantized(space:CGColorSpace(name:color.space)!)
+                return try payload(composite(PSDCodec.flattened(pixels,name:"成片")))
+            }
+            let marked = try WatermarkRender.apply(image,watermark:watermark,asset:asset)
+            return try payload(marked.bitsPerComponent == 8 ? marked :
+                               marked.quantized(space:srgb,fill:jpeg ? bg : nil))
+        }
+        if try highPrecision(id) || format == "tiff16" || color.icc != "srgb" {
+            let original = try verified(id).1
+            let base = try preciseBase(original,document:original.document(pro),v:v,pro:pro,output:color.icc,preview:true)
+            return try finish(base)
+        }
+        let base = try editedPreviewBase(id:id,pro:pro)
+        let analysis = Pro.needsPortraitAnalysis(pro) || Pro.mayWarnExpand(pro)
+            ? try analysisForEdit(id,base:base,pro:pro) : nil
+        let background = try previewBackground(pro)
+        let image = try Pro.render(base,v:v,pro:pro,jpeg:jpeg,bg:bg,analysis:analysis,
+                                   bgImage:background.image,outfitImage:background.outfit,
+                                   missingBgFallback:background.hasMissing,preview:true)
+        var result = try finish(image)
+        if let warning = Pro.expandWarning(pro,analysis:analysis) { result["expandWarning"] = warning }
+        return background.annotate(result)
+    }
+
+    /// Contract §4.1 — returns the cached PortraitAnalysis as a JSON-safe object.
+    func analyzePortrait(id: String) throws -> Object {
+        let base = try previewBase(id)
+        let analysis = try portraitAnalysis(for: id, image: base)
+        var faces: [Object] = []
+        for face in analysis.faces {
+            let landmarks: Object = [
+                "contour": face.contour.map { [$0.x, $0.y] },
+                "leftEye": face.leftEye.map { [$0.x, $0.y] },
+                "rightEye": face.rightEye.map { [$0.x, $0.y] },
+                "leftBrow": face.leftBrow.map { [$0.x, $0.y] },
+                "rightBrow": face.rightBrow.map { [$0.x, $0.y] },
+                "nose": face.nose.map { [$0.x, $0.y] },
+                "outerLips": face.outerLips.map { [$0.x, $0.y] },
+                "innerLips": face.innerLips.map { [$0.x, $0.y] },
+                "leftPupil": face.leftPupil.map { [$0.x, $0.y] } ?? NSNull(),
+                "rightPupil": face.rightPupil.map { [$0.x, $0.y] } ?? NSNull()
+            ]
+            var faceObj: Object = [
+                "index": face.index,
+                "label": face.label,
+                "confidence": face.confidence,
+                "box": [face.box.minX, face.box.minY, face.box.width, face.box.height],
+                "landmarks": landmarks,
+                "yaw": face.yaw,
+                "roll": face.roll
+            ]
+            if let thumb = PortraitVision.faceThumb(face, in: base) {
+                faceObj["thumb"] = thumb
+            }
+            faces.append(faceObj)
+        }
+        let fullAlpha: Bool
+        if let known = files[id]?.hasAlpha {
+            fullAlpha = known || analysis.hasAlpha
+        } else if analysis.hasAlpha {
+            fullAlpha = true
+        } else if let (_, original) = try? verified(id), original.isPNG && max(original.width, original.height) > 1600 {
+            let detected = autoreleasepool { (try? original.upright()).map(Original.hasTranslucentPixels) ?? false }
+            files[id]?.hasAlpha = detected
+            fullAlpha = detected
+        } else {
+            fullAlpha = false
+        }
+        let result: Object = [
+            "id": id,
+            "faces": faces,
+            "hasPersonMask": analysis.personMask != nil,
+            "hasAlpha": fullAlpha,
+            "personBox": analysis.personBox.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? NSNull(),
+            "engine": "apple-vision-offline"
+        ]
+        return result
+    }
+
+    /// Contract §4.2 — temporary candidate preview, does not touch cache or history.
+    func previewInpaint(id: String, v: Any?, pro: Any?,
+                        target: Any?, protect: Any?, protectPoints: Any?,
+                        allowFaces: Any? = nil, usePersonMask: Any? = nil) throws -> Object {
+        if let g = try generatedBase(id,pro) {
+            return try g.photos.previewInpaint(id:id,v:v,pro:g.pro,target:target,protect:protect,
+                                               protectPoints:protectPoints,allowFaces:allowFaces,usePersonMask:usePersonMask)
+        }
+        guard try !highPrecision(id) else { throw Failure("高精度原片暂不支持局部消除。") }
+        let base = try editedPreviewBase(id:id,pro:pro)
+        let analysis = try analysisForEdit(id,base:base,pro:pro)
+        let background = try previewBackground(pro)
+        let result = try Pro.previewInpaint(base, v: v, pro: pro, target: target, protect: protect,
+                                            protectPoints: protectPoints, allowFaces: allowFaces,
+                                            usePersonMask: usePersonMask, analysis: analysis,
+                                            bgImage: background.image, outfitImage: background.outfit,
+                                            missingBgFallback: background.hasMissing)
+        return background.annotate(result)
+    }
+
+    // MARK: Portrait analysis cache
+
+    private func portraitAnalysis(for id: String, image: @autoclosure () throws -> CGImage) throws -> PortraitAnalysis {
+        let sha256 = files[id]?.sha256 ?? ""
+        if let hit = portraitCache.firstIndex(where: { $0.id == id && $0.sha256 == sha256 }) {
+            let entry = portraitCache.remove(at: hit)
+            portraitCache.append(entry)
+            return entry.analysis
+        }
+        // Every caller uses the same EXIF-upright 1600 px input, even on a cold export.
+        let analysis = try PortraitVision.analyze(image())
+        portraitCache.removeAll { $0.id == id }
+        portraitCache.append((id, sha256, analysis))
+        if portraitCache.count > Self.portraitCacheLimit { portraitCache.removeFirst() }
+        return analysis
+    }
+
+    // MARK: Full-size export
+
+    private func preparedPSD(_ doc: PSDDocument, mark: Object?, asset: CGImage?) throws -> PSDDocument {
+        var layers = doc.layers
+        if let mark {
+            guard layers.count < 64 else { throw Failure("添加水印后超过 PSD 的 64 层上限。") }
+            let space = doc.icc.flatMap { CGColorSpace(iccData:$0 as CFData) } ?? srgb
+            let overlay = try WatermarkRender.overlay(width:doc.width,height:doc.height,space:space,
+                                                       watermark:mark,asset:asset)
+            guard let layer = try PSDCodec.flattened(overlay,name:"水印").layers.first
+            else { throw Failure("无法生成 PSD 水印层。") }
+            layers.append(PSDLayer(id:"psd-\(layers.count)",name:"水印",x:0,y:0,width:doc.width,height:doc.height,
+                                   visible:true,opacity:255,blend:"normal",rgba:layer.rgba))
+        }
+        return PSDDocument(width:doc.width,height:doc.height,layers:layers,icc:doc.icc,warnings:[])
+    }
+
+    private func encodePSD(_ doc: PSDDocument, color: ExportColor, mark: Object?, asset: CGImage?) throws -> Data {
+        let output = try preparedPSD(doc,mark:mark,asset:asset)
+        let data = try PSDCodec.encode(output,output:color.icc)
+        guard data.count <= 128*1024*1024, try PSDCodec.decode(data).layers.count == output.layers.count
+        else { throw Failure("PSD 超出大小限制或写入图层不完整。") }
+        return data
+    }
+
+    /// Contract §3.3 — bg / requireBgForTransparent added in 0.3.0 (B04).
+    /// Default values keep every 0.2.0 call site source-compatible.
+    // One full-size image path for print and raster exports, including PSD edits.
+    private func pixels(_ id: String, _ item: Object, _ original: Original, _ doc: PSDDocument?,
+                        _ mark: Object?, _ asset: CGImage?, _ format: Format, _ bg: RGBColor?,
+                        _ requireBgForTransparent: Bool, _ color: ExportColor) throws -> CGImage {
+        let image: CGImage
+        if original.input.precise || format == .tiff16 || color.icc != "srgb" {
+            let result = try autoreleasepool {
+                let base = try preciseBase(original,document:doc,v:item["v"],pro:item["pro"],
+                                           output:color.icc,preview:false)
+                if format == .psd { return base }
+                return try WatermarkRender.apply(base,watermark:mark,asset:asset)
+            }
+            guard result.width == original.width, result.height == original.height,
+                  result.bitsPerComponent == 16, result.colorSpace?.name == color.space
+            else { throw Failure("成片尺寸、位深或目标色彩空间与请求不符。") }
+            if format == .tiff16 {
+                image = result
+            } else {
+                if format == .jpeg && bg == nil && (requireBgForTransparent || original.input.precise || doc != nil),
+                   try result.hasTransparency() { throw Failure("透明图像导出 JPEG 请先选底色，或改用 PNG / TIFF。") }
+                image = try result.quantized(space:CGColorSpace(name:color.space)!,
+                                             fill:format == .jpeg ? (bg ?? .white) : nil)
+            }
+        } else {
+            let background = try Pro.backgroundAsset(item["pro"]).map { try checkedBackground($0).upright() }
+            let outfit = try Pro.outfitAsset(item["pro"]).map { try checkedBackground($0, outfit: true).upright() }
+            let base = try original.upright(document:doc)
+            // B04 native guard: transparent source → JPEG requires an explicit fill color.
+            if format == .jpeg && bg == nil &&
+                (Pro.isCutoutTransparent(item["pro"]) || ((requireBgForTransparent || doc != nil) && Original.hasTranslucentPixels(base))) {
+                throw Failure("透明图像导出 JPEG 前必须先选择填充底色，或改用 PNG 保留透明通道。")
+            }
+            let analysis: PortraitAnalysis? = Pro.needsPortraitAnalysis(item["pro"])
+                ? try analysisForEdit(id,base:max(base.width,base.height) <= 1600 ? base :
+                                      original.upright(limit:1600,document:doc),pro:item["pro"])
+                : nil
+            image = try autoreleasepool {
+                let output = try Pro.render(base, v: item["v"], pro: item["pro"], jpeg: format == .jpeg,
+                               bg: bg, analysis: analysis, bgImage: background, outfitImage: outfit,
+                               missingBgFallback: false, preview: false)
+                if format == .psd { return output }
+                return try WatermarkRender.apply(output,watermark:mark,asset:asset)
+            }
+        }
+        return image
+    }
+
+    func printImage(_ item: Object, settings: Object, watermark: Any?, confirm8bit: Bool, preview: Bool) throws -> CGImage {
+        try PrintPDF.validate(settings)
+        guard let id = item["id"] as? String else { throw Failure("请先选择照片。") }
+        let (entry, original) = try verified(id)
+        guard preview || confirm8bit || !original.input.precision.needs8BitConfirmation else {
+            throw Failure("请明确确认将高位原片转换为 8 位印刷图像。")
+        }
+        if let g = try generatedBase(id,item["pro"],verifiedEntry:entry) {
+            var edited = item
+            edited["pro"] = g.pro
+            return try g.photos.printImage(edited,settings:settings,watermark:watermark,
+                                           confirm8bit:confirm8bit,preview:preview)
+        }
+        let target = settings["icc"] as? String ?? "srgb"
+        let color = try ExportColor(["icc":target == "genericCMYK" ? "srgb" : target])
+        let doc = try original.document(item["pro"])
+        let mark = try OutputOptions(["watermark":watermark ?? NSNull()]).watermark
+        let asset = try watermarkImage(mark)
+        return try pixels(id, item, original, doc, mark, asset, .png, nil, false, color)
+    }
+
+    func render(_ item: Object, format: Format,
+                bg: RGBColor? = nil, requireBgForTransparent: Bool = false,
+                color: ExportColor = .standard, options: OutputOptions = OutputOptions()) throws -> Rendered {
+        guard let id = item["id"] as? String else { throw Failure("照片未打开，请重新选择。") }
+        let (entry, original) = try verified(id)
+        do {
+            let image: CGImage
+            if format != .tiff16 && !color.confirmed && original.input.precision.needs8BitConfirmation {
+                throw Failure("请明确确认导出 8 位副本，或改用 16 位 TIFF。")
+            }
+            if let g = try generatedBase(id,item["pro"],verifiedEntry:entry) {
+                var edited = item
+                edited["pro"] = g.pro
+                let out = try g.photos.render(edited,format:format,bg:bg,requireBgForTransparent:true,
+                                              color:color,options:options)
+                return Rendered(data:out.data,width:out.width,height:out.height,stem:ExportNaming.sourceStem(entry.name),
+                                name:entry.name,sha256:entry.sha256)
+            }
+            let doc = try original.document(item["pro"])
+            let mark = options.watermark
+            let asset = try watermarkImage(mark)
+            func rendered(_ data: Data, _ width: Int, _ height: Int) -> Rendered {
+                let stem = ExportNaming.sourceStem(entry.name)
+                return Rendered(data:data,width:width,height:height,stem:stem,name:entry.name,sha256:entry.sha256)
+            }
+            if format == .psd, let doc, !options.flattenPSD {
+                guard try Pro.preservesLayers(v:item["v"],pro:item["pro"]) else {
+                    throw Failure("当前调整无法写成独立 PSD 图层，请撤销相关调整或明确选择合并导出。")
+                }
+                return try rendered(encodePSD(doc,color:color,mark:mark,asset:asset),doc.width,doc.height)
+            }
+            image = try pixels(id, item, original, doc, mark, asset, format, bg, requireBgForTransparent, color)
+            if format == .psd {
+                let flat = try PSDCodec.flattened(image,name:"成片")
+                return try rendered(encodePSD(flat,color:color,mark:mark,asset:asset),image.width,image.height)
+            }
+            return try rendered(format.encode(image),image.width,image.height)
+        } catch { throw Failure("\(entry.name) · \(error.localizedDescription)") }
+    }
+
+    func export(_ items: [Object], format: Format, to folder: URL,
+                bg: RGBColor? = nil, requireBgForTransparent: Bool = false, color: ExportColor = .standard,
+                naming: ExportNaming? = nil, options: OutputOptions = OutputOptions()) -> Object {
+        var paths = [String](), errors = [String]()
+        for (i,item) in items.enumerated() {
+            autoreleasepool {
+                do {
+                    let id = item["id"] as? String ?? ""
+                    guard files[id] != nil else {
+                        throw Failure("第 \(i+1) 张 · \(unavailableReason(id))")
+                    }
+                    // Per-item bg wins over request-level bg.
+                    var itemBg = bg
+                    if let raw = item["bg"] { itemBg = try Pro.parseHexColor(raw) }
+                    let out = try render(item, format: format, bg: itemBg,
+                                         requireBgForTransparent: requireBgForTransparent, color: color, options:options)
+                    let stem = try ExportNaming.outputStem(out.stem, rule:naming, index:i)
+                    let target = folder.appendingPathComponent(stem).appendingPathExtension(format.ext)
+                    paths.append(try Local.publish(out.data, as: target) {
+                        try format.verify($0, expected: out.data, width: out.width, height: out.height, color:color)
+                    })
+                } catch { errors.append(error.localizedDescription) }
+            }
+        }
+        return ["files": paths, "errors": errors]
+    }
+}
+
+extension Photos {
+    func printRequest(_ data: Object, preview: Bool, urls: [URL]) throws -> Object {
+        let keys: Set<String> = preview ? ["item","printSettings","watermark"] :
+                                          ["items","printSettings","watermark","confirm8bit"]
+        guard keys.isSuperset(of: data.keys), let settings = data["printSettings"] as? Object,
+              urls.count == (preview ? 0 : 1) else { throw Failure("印刷请求或授权目录无效。") }
+        try PrintPDF.validate(settings)
+        let confirmed = try EditInput.flag(data["confirm8bit"])
+        let items = preview ? [data["item"] as? Object ?? [:]] : (data["items"] as? [Object] ?? [])
+        guard (1...50).contains(items.count) else { throw Failure("请选择 1 至 50 张照片导出 PDF。") }
+        func page<T>(_ index: Int, _ body: () throws -> T) throws -> T {
+            do { return try autoreleasepool(invoking: body) }
+            catch { throw Failure("第 \(index+1) 页 · \(error.localizedDescription)") }
+        }
+        var needs = false
+        for (index, item) in items.enumerated() {
+            try page(index) {
+                _ = try EditInput.object(item, ["id","v","pro"], "印刷照片")
+                guard let id = item["id"] as? String, !id.isEmpty else { throw Failure("请先选择照片。") }
+                _ = try Color(item["v"])
+                if try needs8BitConfirmation(id) {
+                    needs = true
+                    if !preview && !confirmed { throw Failure("请明确确认将高位原片转换为 8 位印刷图像。") }
+                }
+            }
+        }
+        func image(_ index: Int) throws -> CGImage {
+            try printImage(items[index], settings:settings, watermark:data["watermark"],
+                           confirm8bit:confirmed, preview:preview)
+        }
+        if preview {
+            var result = try PrintPDF.preview(image(0), settings:settings)
+            result["needs8BitConfirmation"] = needs
+            return result
+        }
+        let folder = urls[0]
+        try Local.check(folder)
+        let result = try PrintPDF.encode(count: items.count, settings: settings, image: image)
+        guard result.pages.count == items.count, result.data.count <= 512 * 1024 * 1024 else {
+            throw Failure("PDF 页数不符或超过 512 MiB，请拆批导出。")
+        }
+        let path = try Local.publish(result.data, as:folder.appendingPathComponent("影简印刷.pdf")) { temp in
+            guard try Local.read(temp, limit:result.data.count) == result.data else {
+                throw Failure("PDF 写入不完整。")
+            }
+            try PrintPDF.verify(temp, settings:settings, pages:result.pages)
+        }
+        return ["files":[path], "errors":[String](), "pages":result.pages]
+    }
+}
+
+// MARK: Confirmed generation assets
+extension Photos {
+    // Keep the photo slot, identity and original SHA untouched. The short-lived
+    // instance has separate image/portrait caches and verifies its own file again.
+    private func generatedBase(_ id: String, _ raw: Any?, verifiedEntry: Entry? = nil) throws -> (photos:Photos,pro:Object)? {
+        guard var pro = raw as? Object, pro.keys.contains("generated") else { return nil }
+        if verifiedEntry == nil { _ = try verified(id) }
+        let value = pro.removeValue(forKey:"generated")
+        guard let ref = try AIGenImage.asset(value),
+              let a = (value as? Object)?["asset"] as? Object,
+              let source = backgrounds[ref.id], source.sha256 == ref.sha256,
+              (try? ProjectDisk.regular(source.url)) != nil,
+              let image = try? Original(source.url,auxiliary:true), image.isPNG,
+              image.input.orientation == .up, image.input.depth == 8,
+              image.sha256 == ref.sha256, image.width == a["width"] as? Int,
+              image.height == a["height"] as? Int else {
+            throw Failure("生成结果缺失、尺寸不符或已被替换，请重新定位原生成结果。")
+        }
+        if pendingGeneration?.asset["id"] as? String == ref.id { pendingGeneration = nil }
+        let isolated = Photos()
+        isolated.setProjectSource(source,id:id)
+        isolated.replaceBackgroundSources(backgrounds)
+        return (isolated,pro)
+    }
+
+    func analyzePortrait(id: String, pro: Any?) throws -> Object {
+        if let g = try generatedBase(id,pro) {
+            try Pro.validate(g.pro)
+            _ = try g.photos.verified(id).1.document(g.pro)
+            return try g.photos.analyzePortrait(id:id)
+        }
+        return try analyzePortrait(id:id)
+    }
+
+    private func checkGenerationGeometry(_ source: Original, _ pro: Object) throws {
+        // Pro.Frame's exact permutations never interpolate across a crop boundary.
+        // Reject combinations with cross-boundary samples, including pre-crop
+        // neighbourhood filters, rather than silently sending different edits.
+        let swap = ((pro["turn"] as? Int ?? 0) % 2) != 0
+        let w = swap ? source.height : source.width, h = swap ? source.width : source.height
+        let crop = (pro["crop"] as? [NSNumber])?.map(\.doubleValue) ?? [0,0,1,1]
+        let parts = [crop[0]*Double(w),crop[1]*Double(h),crop[2]*Double(w),crop[3]*Double(h)]
+        let plan = try LayerPlan(pro)
+        if crop != [0,0,1,1] {
+            let ambiguous = ["angle","tiltX","tiltY","texture","clarity","sharpen","lumaNoise","chromaNoise","dehaze"]
+                .contains { (pro[$0] as? NSNumber)?.doubleValue ?? 0 != 0 }
+            guard !ambiguous, plan?.needsAnalysis != true, plan?.layers.contains(where:{ $0.detail.active }) != true,
+                  parts[2] >= 0.5, parts[3] >= 0.5,
+                  parts.allSatisfy({ abs($0.rounded()-$0) < 1e-9 }) else {
+                throw AIError("INVALID","当前裁切与调整可能采到框外像素。请先导出可见成片，再打开该副本生成。")
+            }
+        }
+        var width = max(1,Int(parts[2].rounded())), height = max(1,Int(parts[3].rounded()))
+        try AIGenImage.checkCanvas(width,height)
+        if let expand = plan?.expand {
+            if expand.direction != .top && expand.direction != .bottom { width = Int((Double(width)*expand.ratio).rounded()) }
+            if expand.direction != .left && expand.direction != .right { height = Int((Double(height)*expand.ratio).rounded()) }
+            try AIGenImage.checkCanvas(width,height)
+        }
+        // Reserve space for full-resolution source, sRGB conversion, Pro rasters and crop.
+        guard w*h*16 + width*height*4 <= 512*1024*1024 else { throw AIGenImage.tooLarge }
+    }
+
+    func generationBase(id: String, v: Any?, pro: Any?, confirm8bit: Bool) throws -> CGImage {
+        do {
+            let (entry,source) = try verified(id)
+            guard confirm8bit || !source.input.precision.needs8BitConfirmation else {
+                throw AIError("CONFIRM_8BIT","请先确认将高位图像合并为 8 位 sRGB 生成副本。")
+            }
+            if let g = try generatedBase(id,pro,verifiedEntry:entry) {
+                return try g.photos.generationBase(id:id,v:v,pro:g.pro,confirm8bit:confirm8bit)
+            }
+            guard let edits = pro as? Object else { throw AIError.invalid }
+            do { _ = try Color(v); try Pro.validate(edits) } catch { throw AIError.invalid }
+            try checkGenerationGeometry(source,edits)
+            let doc = try source.document(edits)
+            let result: CGImage
+            if source.input.precision.needs8BitConfirmation {
+                let precise = try preciseBase(source,document:doc,v:v,pro:edits,output:"srgb",preview:false)
+                result = try precise.quantized(space:srgb)
+            } else {
+                var reserved = source.width*source.height*16
+                func auxiliary(_ ref: BackgroundAssetRef, outfit: Bool) throws -> CGImage {
+                    let asset = try checkedBackground(ref,outfit:outfit)
+                    // Check retained surfaces and transient decode before materializing the asset.
+                    let area = asset.width*asset.height
+                    guard reserved+area*12+64*1024*1024 <= 512*1024*1024 else { throw AIGenImage.tooLarge }
+                    reserved += area*4
+                    return try autoreleasepool { try asset.upright() }
+                }
+                let bg = try Pro.backgroundAsset(edits).map { try auxiliary($0,outfit:false) }
+                let outfit = try Pro.outfitAsset(edits).map { try auxiliary($0,outfit:true) }
+                let base = try autoreleasepool { try AIGenImage.clean(source.upright(document:doc)) }
+                let analysis: PortraitAnalysis? = Pro.needsPortraitAnalysis(edits)
+                    ? try analysisForEdit(id,base:max(base.width,base.height) <= 1600 ? base :
+                                          source.upright(limit:1600,document:doc),pro:edits) : nil
+                result = try Pro.render(base,v:v,pro:edits,jpeg:false,analysis:analysis,bgImage:bg,
+                                        outfitImage:outfit,missingBgFallback:false,preview:false)
+            }
+            try AIGenImage.checkCanvas(result.width,result.height)
+            return try AIGenImage.clean(result)
+        } catch let error as AIError { throw error }
+        catch { throw AIError("SOURCE_CHANGED","原片或依赖素材不可用，或当前调整无法安全合并，请检查后再试。") }
+    }
+
+    func registerGeneration(_ result: AIGenResult, directory: URL) throws -> Object {
+        do {
+            try AIGenImage.checkPNG(result.png,width:result.width,height:result.height)
+            guard directory.lastPathComponent == "generated" else { throw AIError.storage }
+            let pathName = directory.path
+            let directory = (pathName.hasPrefix("/var/") || pathName.hasPrefix("/tmp/"))
+                ? URL(fileURLWithPath:"/private"+pathName,isDirectory:true) : directory
+            try Stage4Data.validate(directory,create:true)
+            var dir = stat()
+            guard lstat(directory.path,&dir) == 0, dir.st_uid == geteuid(), dir.st_mode & 0o077 == 0 else {
+                throw AIError.storage
+            }
+            let id = "bg-"+UUID().uuidString, name = "生成结果.png"
+            let digest = ProjectDisk.digest(result.png)
+            let target = directory.appendingPathComponent(UUID().uuidString+".png")
+            var inode = stat()
+            let path = try Local.publish(result.png,as:target) { temp in
+                let fd = Darwin.open(temp.path,O_RDONLY|O_NOFOLLOW_ANY|O_NONBLOCK|O_CLOEXEC)
+                guard fd >= 0 else { throw AIError.storage }
+                defer { close(fd) }
+                guard fstat(fd,&inode) == 0, inode.st_size == result.png.count,
+                      inode.st_mode & S_IFMT == S_IFREG, inode.st_nlink == 1, inode.st_uid == geteuid(),
+                      fchmod(fd,0o600) == 0, fsync(fd) == 0 else { throw AIError.storage }
+                let check = try Original(temp,auxiliary:true)
+                guard check.isPNG, check.input.data == result.png, check.sha256 == digest,
+                      check.width == result.width, check.height == result.height,
+                      check.input.depth == 8, check.input.orientation == .up else { throw AIError.storage }
+                _ = try check.input.decoded()
+                var current = stat()
+                guard lstat(temp.path,&current) == 0, current.st_nlink == 1,
+                      current.st_ino == inode.st_ino, current.st_dev == inode.st_dev,
+                      current.st_mode & 0o777 == 0o600 else { throw AIError.storage }
+            }
+            let url = URL(fileURLWithPath:path)
+            let asset: Object = ["id":id,"name":name,"sha256":digest,"width":result.width,"height":result.height]
+            setBackgroundSource(ProjectSource(url:url,sha256:digest,name:name),id:id)
+            pendingGeneration = (asset,url,inode.st_dev,inode.st_ino)
+            return asset
+        } catch { throw AIError("STORAGE","无法安全登记生成结果，原片未更改。") }
+    }
+
+    // Called only by the serial Bridge while committing. Never delete by a
+    // caller-supplied path, hash alone, or ID from a previous project.
+    func rollbackGeneration(_ asset: Object) {
+        guard let pending = pendingGeneration, NSDictionary(dictionary:pending.asset).isEqual(to:asset),
+              let id = asset["id"] as? String, let source = backgrounds[id],
+              source.url == pending.url, source.sha256 == asset["sha256"] as? String,
+              !backgrounds.contains(where:{ $0.key != id && $0.value.url == pending.url }),
+              !files.values.contains(where:{ $0.url == pending.url }) else { return }
+        pendingGeneration = nil
+        backgrounds.removeValue(forKey:id)
+        backgroundCache.removeAll { $0.id == id }
+        let fd = Darwin.open(pending.url.deletingLastPathComponent().path,O_RDONLY|O_NOFOLLOW_ANY|O_DIRECTORY|O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var st = stat()
+        let file = pending.url.lastPathComponent
+        func matches() -> Bool {
+            fstatat(fd,file,&st,AT_SYMLINK_NOFOLLOW) == 0 && st.st_dev == pending.dev &&
+            st.st_ino == pending.ino && st.st_nlink == 1 && st.st_mode & S_IFMT == S_IFREG
+        }
+        guard matches(), let data = try? Local.read(pending.url,limit:96*1024*1024),
+              ProjectDisk.digest(data) == source.sha256, matches() else { return }
+        _ = unlinkat(fd,file,0)
+    }
+}

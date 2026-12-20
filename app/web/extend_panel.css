@@ -1,0 +1,27 @@
+.x3-panel .s3-tabs{margin:8px 0 2px}
+.x3-panel .x3-dir{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:8px 0}
+.x3-panel .x3-dir button{width:100%;padding-inline:4px}
+.x3-panel .x3-color-fields{margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.x3-panel .x3-color-fields button{display:inline-flex;align-items:center;gap:4px;width:auto;padding-inline:7px;white-space:nowrap}
+.x3-panel .x3-color-fields button::before{content:"";flex:0 0 11px;width:11px;height:11px;border:1px solid #ffffff66;border-radius:3px;background:var(--swatch)}
+.x3-panel .x3-color-fields input[type=color]{width:29px;height:24px;background:none;border:0;padding:1px;flex:0 0 29px}
+.x3-panel .x3-color-fields input[type=text]{width:82px;padding-inline:6px;font-variant-numeric:tabular-nums}
+.x3-panel .x3-ref-host{min-width:0;display:grid;gap:6px}
+.x3-panel .x3-ref-host:empty{display:none}
+.x3-panel .x3-error{color:var(--err)}
+.x3-panel .x3-guard{display:grid;gap:8px;margin-top:6px;padding:10px;background:#30271f;border:1px solid #705236;border-radius:9px}
+.x3-panel .x3-guard p{margin:0;color:#e5cfb9;font-size:12px}
+.x3-panel .s3-bg-alert{padding:9px;background:#30271f;border:1px solid #705236;border-radius:9px}
+.x3-panel .s3-bg-alert strong{font-size:12px;color:var(--warn)}
+.x3-panel .s3-bg-alert p{color:#e5cfb9;font-size:12px;margin:4px 0}
+.x3-panel .s3-bg-alert button:first-child{background:#60472d;color:#ffdfb3}
+.x3-panel .x3-ref-alert{padding:9px;background:#30271f;border:1px solid #705236;border-radius:9px}
+.x3-panel .x3-ref-alert strong{font-size:12px;color:var(--warn)}
+.x3-panel .x3-ref-alert p{color:#e5cfb9;font-size:12px;margin:4px 0}
+.x3-panel .x3-ref-alert button:first-child{background:#60472d;color:#ffdfb3}
+.x3-panel .s3-bg-info{display:flex;gap:9px;align-items:center;min-width:0}
+.x3-panel .s3-bg-info img{width:58px;height:44px;border-radius:6px;object-fit:cover}
+.x3-panel .s3-bg-info strong{font-size:12px}
+.x3-panel .s3-bg-info p{font-size:12px;margin:1px 0}
+.x3-panel button{white-space:normal;overflow-wrap:anywhere}
+.x3-panel .main{padding-block:6px}
