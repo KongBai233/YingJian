@@ -11,7 +11,7 @@ struct Failure: LocalizedError {
 
 // Keep the existing store API. Invalid overrides never fall back to user data.
 enum Stage4Data {
-    private static let invalid = Failure("请为阶段 6 选择本机独立数据目录，不能使用旧版目录、文件或符号链接。")
+    private static let invalid = Failure("请为阶段 7 第二批 选择本机独立数据目录，不能使用旧版目录、文件或符号链接。")
 
     static func resolve(in support: URL,
                         override: String? = ProcessInfo.processInfo.environment["YJ_DATA_HOME"]) throws -> URL {
@@ -28,32 +28,38 @@ enum Stage4Data {
     }
 
     // Also reject paths supplied by panels or previously saved project references.
-    private static let legacy: Set<String> = ["影简", "映简", "影简-stage4", "影简-stage4-b2", "stage4b2", "影简-stage4-b3", "stage4b3", "影简-stage5-b1", "stage5b1", "影简-stage5-b2", "stage5b2", "影简-stage5-b3", "stage5b3", "影简-stage5-b3-compare", "stage5b3compare", "影简-stage6-b1", "stage6b1", "影简-stage6-b2", "stage6b2"]
+    private static let legacy: Set<String> = ["影简", "映简", "影简-stage4", "影简-stage4-b2", "stage4b2", "影简-stage4-b3", "stage4b3", "影简-stage5-b1", "stage5b1", "影简-stage5-b2", "stage5b2", "影简-stage5-b3", "stage5b3", "影简-stage5-b3-compare", "stage5b3compare", "影简-stage6-b1", "stage6b1", "影简-stage6-b2", "stage6b2", "影简-stage7-b1", "stage7b1", "stage5b3-compare"]
 
     static func excludeLegacy(_ url: URL) throws {
         guard url.isFileURL, !url.pathComponents.contains("..") else { throw invalid }
-        let parts = url.standardized.pathComponents
-        for (parent, name) in zip(parts, parts.dropFirst()) where legacy.contains(name.lowercased()) {
-            if ["application support", "shared"].contains(parent.lowercased()) { throw invalid }
-        }
+        guard url.pathComponents.allSatisfy({ !legacy.contains(Self.fold($0)) }) else { throw invalid }
+    }
+
+    static func fold(_ name: String) -> String {
+        name.precomposedStringWithCompatibilityMapping.folding(options: [.caseInsensitive], locale: nil)
+    }
+
+    static func physical(_ url: URL) -> String {
+        let path = url.path
+        return path == "/var" || path == "/tmp" || path.hasPrefix("/var/") || path.hasPrefix("/tmp/")
+            ? "/private" + path : path
     }
 
     static func validate(_ home: URL, create: Bool = false) throws {
-        guard home.isFileURL, home.path != "/", !home.pathComponents.contains(".."),
-              home.pathComponents.allSatisfy({ !legacy.contains($0.lowercased()) }) else { throw invalid }
-        // macOS presents the system temporary directories as /var/... and /tmp/...
-        // Open their physical paths, without following any user-supplied symlinks.
-        let path = home.path
-        let physical = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
-        let fd = try openDirectory(physical, create: create)
+        try excludeLegacy(home)
+        guard home.path != "/" else { throw invalid }
+        try LocalFile.mountsAllow(physical(home))
+        let fd = try openDirectory(physical(home), create: create)
         defer { close(fd) }
-        try Local.check(home)
-        for name in ["looks.json", "meta.json", "styles.json", "styles.lock", "projects", "exports"] {
+        _ = try LocalFile.volume(fd)
+        try LocalFile.checkFlags(fd, try LocalFile.info(fd))
+        for name in ["looks.json", "looks.lock", "meta.json", "styles.json", "styles.lock",
+                     "projects", "exports", "ai", "tether", "materials", "material-backgrounds"] {
             var st = stat()
             if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
                 guard errno == ENOENT else { throw invalid }
-            } else if name.hasSuffix(".json") || name == "styles.lock" {
-                guard st.st_mode & S_IFMT == S_IFREG && st.st_nlink == 1 else { throw invalid }
+            } else if name.hasSuffix(".json") || name.hasSuffix(".lock") {
+                guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else { throw invalid }
             } else {
                 guard st.st_mode & S_IFMT == S_IFDIR else { throw invalid }
             }
@@ -125,62 +131,112 @@ func validNumber(_ value: Any?) -> Bool {
     return n.doubleValue.rounded() == n.doubleValue
 }
 
-struct Looks {
+final class Looks {
     static func libraryDirectory(in support: URL) -> URL {
-        support.appendingPathComponent("影简-stage7-b1", isDirectory: true)
+        support.appendingPathComponent("影简-stage7-b2", isDirectory: true)
     }
 
     let directory: URL
-    private var file: URL { directory.appendingPathComponent("looks.json") }
-    private static let fields: Set<String> = ["亮度","色温","饱和度","对比度","高光","阴影","色调","曝光"]
-    private static let limit = 4 * 1024 * 1024
+    private var loaded = false
+    private var revision: String?
+    private static let limit = 64 * 1024 * 1024
+    private static let recordLimit = 24 * 1024 * 1024
 
-    private static func validate(_ look: Object) throws {
-        guard Set(look.keys) == ["format","name","params"], look["format"] as? String == "YJ-color-1",
-              let name = look["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let params = look["params"] as? Object, Set(params.keys) == fields,
-              params.values.allSatisfy(validNumber) else { throw Failure("配方格式或参数不正确。") }
+    init(directory: URL) { self.directory = directory }
+
+    private static func encode(_ value: Any) throws -> Data {
+        try JSONEncoder().encode(RecipeJSON(raw: value))
+    }
+
+    // Keep binary64 values exact through the library rather than introducing a
+    // decimal intermediate on the next load.
+    private struct RecipeJSON: Encodable {
+        let raw: Any
+        func encode(to encoder: Encoder) throws {
+            var out = encoder.singleValueContainer()
+            switch raw {
+            case let value as String: try out.encode(value)
+            case let value as NSNumber: try out.encode(value.doubleValue)
+            case let value as Object: try out.encode(value.mapValues { RecipeJSON(raw: $0) })
+            case let value as [Any]: try out.encode(value.map { RecipeJSON(raw: $0) })
+            default: throw Failure("配方内容无效。")
+            }
+        }
+    }
+
+    private static func validate(_ list: [Object]) throws {
+        var channels = 0
+        for look in list {
+            try ColorRecipe.validate(look)
+            let lut = (look["params"] as? Object)?["lut"] as? Object
+            channels += (lut?["values"] as? [NSNumber])?.count ?? 0
+            guard channels <= 3_295_500 else { throw Failure("配方库中的色表总量超限。") }
+        }
+    }
+
+    private func read(_ fd: Int32) throws -> ([Object], String?) {
+        do {
+            guard let bytes = try LocalFile.readOptional(fd, "looks.json", limit: Self.limit) else {
+                return ([], nil)
+            }
+            return (try ColorRecipe.readLibrary(bytes), ProjectDisk.digest(bytes))
+        } catch {
+            throw Failure("本机配方库损坏、超限或无法读取，已保留原文件。")
+        }
     }
 
     func load() throws -> [Object] {
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-        let data = try Local.read(file, limit: Self.limit)
-        guard let list = try JSONSerialization.jsonObject(with: data) as? [Object] else {
-            throw Failure("本机配方库损坏，已保留原文件。")
+        try LocalFile.withHome(directory, lock: "looks.lock") { fd in
+            let (list, digest) = try read(fd)
+            revision = digest
+            loaded = true
+            return list
         }
-        try list.forEach(Self.validate)
-        return list
     }
 
     func save(_ list: [Object]) throws {
-        try list.forEach(Self.validate)
-        let data = try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])
-        guard data.count <= Self.limit else { throw Failure("本机配方库超过 4 MB。") }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try Local.check(directory)
-        guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-            throw Failure("配方目录不能是符号链接。")
+        try Self.validate(list)
+        let bytes = try Self.encode(list)
+        _ = try ColorRecipe.readLibrary(bytes)
+        try LocalFile.withHome(directory, lock: "looks.lock") { fd in
+            let (_, digest) = try read(fd)
+            guard loaded ? revision == digest : digest == nil else {
+                throw Failure("配方库已更新，请重新读取后再保存。")
+            }
+            try LocalFile.publish(fd, "looks.json", bytes: bytes, expected: digest, limit: Self.limit)
+            revision = ProjectDisk.digest(bytes)
+            loaded = true
         }
-        _ = try load() // Do not replace an unreadable or incompatible library.
-        try data.write(to: file, options: .atomic)
     }
 
     func importText(_ url: URL) throws -> String {
-        guard url.pathExtension.lowercased() == "json",
-              let text = String(data: try Local.read(url, limit: 32000), encoding: .utf8)
-        else { throw Failure("请选择 UTF-8 编码的 JSON 配方。") }
-        return text // The JS importer owns parsing and reports compatibility errors.
+        guard url.pathExtension.lowercased() == "json" else { throw Failure("请选择 JSON 配方。") }
+        let bytes = try LocalFile.readSelected(url, limit: Self.recordLimit)
+        let look = try ColorRecipe.read(bytes)
+        return String(decoding: try Self.encode(look), as: UTF8.self)
     }
 
     func exportText(_ text: String, to url: URL) throws -> String {
-        let data = Data(text.utf8)
-        guard url.pathExtension.lowercased() == "json", data.count <= 32000,
-              let look = try JSONSerialization.jsonObject(with: data) as? Object
-        else { throw Failure("请选择 JSON 格式，配方最多 32000 字节。") }
-        try Self.validate(look)
-        return try Local.publish(data, as: url) { temp in
-            guard try Local.read(temp, limit: 32000) == data else { throw Failure("配方写入校验失败。") }
+        guard url.pathExtension.lowercased() == "json" else { throw Failure("请选择 JSON 格式。") }
+        let look = try ColorRecipe.read(Data(text.utf8))
+        let bytes = try Self.encode(look)
+        _ = try ColorRecipe.read(bytes)
+        let parent = url.deletingLastPathComponent()
+        let fd = try LocalFile.openPath(parent)
+        defer { close(fd) }
+        let stem = url.deletingPathExtension().lastPathComponent
+        for i in 1...10_000 {
+            let name = i == 1 ? url.lastPathComponent : "\(stem)_\(i).json"
+            try LocalFile.checkComponent(name)
+            if try LocalFile.entry(fd, name) != nil { continue }
+            do {
+                try LocalFile.publish(fd, name, bytes: bytes, expected: nil, limit: Self.recordLimit)
+                return parent.appendingPathComponent(name).path
+            } catch let error as AIError where error.code == "CHANGED" {
+                continue
+            }
         }
+        throw Failure("同名文件过多，请换一个目录。")
     }
 }
 
@@ -391,5 +447,249 @@ struct StyleProfiles {
             catch { throw Failure("风格档案写入失败，请检查文件是否已更改或目录是否可写。") }
             return .digest(ProjectDisk.digest(bytes))
         }
+    }
+}
+
+// Descriptor-relative access shared by the recipe library and material index.
+enum LocalFile {
+    static let unsafe = AIError("UNSAFE", "请选择可核实的本机普通文件或目录。")
+    static let missing = AIError("MISSING", "文件或目录已移走，请重新定位。")
+    static let changed = AIError("CHANGED", "文件已变更，请刷新后重试。")
+    static let storage = AIError("STORAGE", "本机记录无法读取或保存，已保留原有记录。")
+    static let limitError = AIError("LIMIT", "文件或本次操作超过容量限制。")
+    static let fileFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    static let dirFlags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC
+
+    static func checkComponent(_ name: String) throws {
+        let folded = Stage4Data.fold(name)
+        guard !folded.isEmpty, folded != ".", folded != "..", name.utf8.count <= 255,
+              folded.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)) == nil,
+              !folded.unicodeScalars.contains(where: { $0.properties.generalCategory == .format })
+        else { throw unsafe }
+    }
+
+    static func mountsAllow(_ path: String) throws {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0, count < 4096 else { throw unsafe }
+        var mounts = Array(repeating: statfs(), count: Int(count) + 8)
+        let capacity = Int32(mounts.count * MemoryLayout<statfs>.stride)
+        let found = mounts.withUnsafeMutableBufferPointer { getfsstat($0.baseAddress, capacity, MNT_NOWAIT) }
+        guard found > 0, found < mounts.count else { throw unsafe }
+        for var item in mounts.prefix(Int(found)) {
+            let name = withUnsafeBytes(of: &item.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if (item.f_flags & UInt32(MNT_LOCAL) == 0 || item.f_flags & UInt32(MNT_AUTOMOUNTED) != 0),
+               encloses(name, path) { throw unsafe }
+        }
+    }
+
+    static func encloses(_ parent: String, _ path: String) -> Bool {
+        func firmlink(_ p: String) -> String {
+            let prefix = "/System/Volumes/Data"
+            if p == prefix { return "/" }
+            return p.hasPrefix(prefix + "/") ? String(p.dropFirst(prefix.count)) : p
+        }
+        let parts = firmlink(path).split(separator: "/").map { Stage4Data.fold(String($0)) }
+        let prefix = firmlink(parent).split(separator: "/").map { Stage4Data.fold(String($0)) }
+        return parts.starts(with: prefix)
+    }
+
+    static func volume(_ fd: Int32) throws -> String {
+        var state = statfs()
+        guard fstatfs(fd, &state) == 0, state.f_flags & UInt32(MNT_LOCAL) != 0,
+              state.f_flags & UInt32(MNT_AUTOMOUNTED) == 0 else { throw unsafe }
+        return withUnsafeBytes(of: &state.f_fsid) { Data($0).base64EncodedString() }
+    }
+
+    static func info(_ fd: Int32) throws -> stat {
+        var value = stat()
+        guard fstat(fd, &value) == 0 else { throw unsafe }
+        return value
+    }
+
+    static func entry(_ parent: Int32, _ name: String) throws -> stat? {
+        var value = stat()
+        guard fstatat(parent, name, &value, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw unsafe
+        }
+        return value
+    }
+
+    static func sameNode(_ a: stat, _ b: stat) -> Bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode & S_IFMT == b.st_mode & S_IFMT
+    }
+
+    static func sameFile(_ a: stat, _ b: stat) -> Bool {
+        sameNode(a, b) && a.st_nlink == b.st_nlink && a.st_size == b.st_size &&
+            a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec &&
+            a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+    }
+
+    static func checkFlags(_ fd: Int32, _ st: stat) throws {
+        guard st.st_flags & UInt32(SF_DATALESS) == 0 else { throw unsafe }
+        var finderInfo = [UInt8](repeating: 0, count: 32)
+        let count = finderInfo.withUnsafeMutableBytes {
+            fgetxattr(fd, "com.apple.FinderInfo", $0.baseAddress, $0.count, 0, 0)
+        }
+        if count < 0, errno == ENOATTR { return }
+        guard count == 32, finderInfo[8] & 0x80 == 0,
+              st.st_mode & S_IFMT != S_IFDIR || finderInfo[8] & 0x20 == 0 else { throw unsafe }
+    }
+
+    static func path(_ fd: Int32) throws -> String {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &buffer) == 0 else { throw unsafe }
+        return String(cString: buffer)
+    }
+
+    static func openPath(_ url: URL, checkDirectory: (Int32) throws -> Void = { _ in }) throws -> Int32 {
+        do { try Stage4Data.excludeLegacy(url) } catch { throw unsafe }
+        let physical = Stage4Data.physical(url)
+        guard physical.hasPrefix("/") else { throw unsafe }
+        try mountsAllow(physical)
+        var fd = open("/", dirFlags)
+        guard fd >= 0 else { throw unsafe }
+        do {
+            for part in physical.split(separator: "/") {
+                let next = try openChild(fd, String(part), directory: true)
+                close(fd)
+                fd = next
+                try checkDirectory(fd)
+            }
+            try Stage4Data.excludeLegacy(URL(fileURLWithPath: path(fd)))
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    static func openChild(_ parent: Int32, _ name: String, directory: Bool, within volumeID: String? = nil) throws -> Int32 {
+        try checkComponent(name)
+        guard let before = try entry(parent, name) else { throw missing }
+        let type = directory ? S_IFDIR : S_IFREG
+        guard before.st_mode & S_IFMT == type, directory || before.st_nlink == 1,
+              before.st_flags & UInt32(SF_DATALESS) == 0 else { throw unsafe }
+        let fd = openat(parent, name, directory ? dirFlags : fileFlags)
+        guard fd >= 0 else { throw errno == ENOENT ? missing : unsafe }
+        do {
+            let after = try info(fd)
+            guard directory ? sameNode(before, after) : sameFile(before, after) else { throw changed }
+            let actual = try volume(fd)
+            guard volumeID == nil || actual == volumeID else { throw unsafe }
+            try checkFlags(fd, after)
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    static func readFile(_ parent: Int32, _ name: String, limit: Int, within volumeID: String? = nil,
+                         privateMode: Bool = false, checking: () throws -> Void = {}) throws -> (Data, stat) {
+        let fd = try openChild(parent, name, directory: false, within: volumeID)
+        defer { close(fd) }
+        let before = try info(fd)
+        guard !privateMode || (before.st_uid == geteuid() && before.st_mode & 0o777 == 0o600) else { throw unsafe }
+        guard before.st_size <= limit else { throw limitError }
+        guard before.st_size > 0 else { throw AIError("INVALID", "文件为空。") }
+        var result = Data(capacity: Int(before.st_size))
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while result.count <= before.st_size {
+            try checking()
+            let length = min(buffer.count, Int(before.st_size) - result.count + 1)
+            let n = Darwin.read(fd, &buffer, length)
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0 else { throw storage }
+            if n == 0 { break }
+            result.append(contentsOf: buffer.prefix(n))
+        }
+        guard result.count == before.st_size, try sameFile(before, info(fd)),
+              let current = try entry(parent, name), sameFile(before, current) else { throw changed }
+        return (result, before)
+    }
+
+    static func readOptional(_ parent: Int32, _ name: String, limit: Int, privateMode: Bool = false) throws -> Data? {
+        guard try entry(parent, name) != nil else { return nil }
+        return try readFile(parent, name, limit: limit, privateMode: privateMode).0
+    }
+
+    static func readSelected(_ url: URL, limit: Int) throws -> Data {
+        let folder = url.deletingLastPathComponent()
+        let fd = try openPath(folder)
+        defer { close(fd) }
+        let (bytes, original) = try readFile(fd, url.lastPathComponent, limit: limit, within: volume(fd))
+        let again = try openPath(folder)
+        defer { close(again) }
+        guard try sameNode(info(fd), info(again)), let leaf = try entry(again, url.lastPathComponent),
+              sameFile(original, leaf) else { throw changed }
+        return bytes
+    }
+
+    static func privateDirectory(_ parent: Int32, _ name: String) throws -> Int32 {
+        guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw storage }
+        let fd = try openChild(parent, name, directory: true, within: volume(parent))
+        do {
+            let st = try info(fd)
+            guard st.st_uid == geteuid(), st.st_mode & 0o777 == 0o700 else { throw unsafe }
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    static func withHome<T>(_ directory: URL, lock: String, _ body: (Int32) throws -> T) throws -> T {
+        try Stage4Data.validate(directory)
+        let fd = try openPath(directory)
+        defer { close(fd) }
+        return try withLock(fd, lock, body)
+    }
+
+    static func withLock<T>(_ parent: Int32, _ name: String, _ body: (Int32) throws -> T) throws -> T {
+        let fd = openat(parent, name, O_CREAT | O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw storage }
+        defer { close(fd) }
+        let st = try info(fd)
+        guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1, st.st_uid == geteuid(),
+              st.st_mode & 0o777 == 0o600 else { throw unsafe }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR { throw storage }
+        }
+        guard let live = try entry(parent, name), sameNode(st, live) else { throw changed }
+        return try body(parent)
+    }
+
+    static func publish(_ parent: Int32, _ name: String, bytes: Data, expected: String?, limit: Int,
+                        install: (() throws -> Void) throws -> Void = { try $0() }) throws {
+        let temp = ".yj-\(UUID().uuidString).tmp"
+        let fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw storage }
+        defer { close(fd) }
+        let created = try info(fd)
+        defer {
+            if let live = try? entry(parent, temp), sameNode(created, live) { _ = unlinkat(parent, temp, 0) }
+        }
+        try bytes.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw storage }
+                offset += n
+            }
+        }
+        guard fsync(fd) == 0, try readFile(parent, temp, limit: limit, privateMode: true).0 == bytes else { throw storage }
+        if let expected {
+            guard let previous = try readOptional(parent, name, limit: limit),
+                  ProjectDisk.digest(previous) == expected else { throw changed }
+        }
+        try install {
+            let status = expected == nil
+                ? renameatx_np(parent, temp, parent, name, UInt32(RENAME_EXCL))
+                : renameat(parent, temp, parent, name)
+            guard status == 0 else { throw errno == EEXIST ? changed : storage }
+        }
+        _ = fsync(parent)
     }
 }

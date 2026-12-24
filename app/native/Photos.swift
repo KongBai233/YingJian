@@ -3,6 +3,7 @@ import ImageIO
 import CryptoKit
 import UniformTypeIdentifiers
 import zlib
+import Darwin
 
 // ImageIO can return a partial bitmap with statusComplete. Check the original
 // container first, including on re-open for export. No image data is repaired.
@@ -278,8 +279,8 @@ private struct Original {
         return PSDDocument(width:doc.width,height:doc.height,layers:layers,icc:doc.icc,warnings:doc.warnings)
     }
 
-    init(_ url: URL, auxiliary: Bool = false) throws {
-        let data = try Local.read(url, limit: 128 * 1024 * 1024)
+    init(_ url: URL, auxiliary: Bool = false, verifiedBytes: Data? = nil) throws {
+        let data = try verifiedBytes ?? Local.read(url, limit: 128 * 1024 * 1024)
         input = try MainImage(data, pathExtension: url.pathExtension)
         guard !auxiliary || ["png","jpeg"].contains(input.kind) else { throw Failure("参考图和背景仅支持 JPEG 或 PNG。") }
         width = input.width
@@ -528,18 +529,28 @@ final class Photos {
     private var backgrounds: [String: ProjectSource] = [:]
     // Single-flight Bridge may roll back only its most recent undelivered registration.
     private var pendingGeneration: (asset:Object, url:URL, dev:dev_t, ino:ino_t)?
+    private struct PendingMaterial {
+        let asset: Object
+        let url: URL
+        let home, directory, file: stat
+    }
+    private var pendingMaterial: PendingMaterial?
     private var backgroundCache: [(id: String, sha256: String, image: CGImage)] = []
 
     func backgroundSource(_ id: String) -> ProjectSource? { backgrounds[id] }
 
     func replaceBackgroundSources(_ sources: [String: ProjectSource]) {
         pendingGeneration = nil
+        pendingMaterial = nil
         backgrounds = sources
         backgroundCache.removeAll()
     }
 
     func setBackgroundSource(_ source: ProjectSource, id: String) {
         if pendingGeneration?.asset["id"] as? String == id { pendingGeneration = nil }
+        if pendingMaterial?.asset["id"] as? String == id || pendingMaterial?.url == source.url {
+            pendingMaterial = nil
+        }
         backgrounds[id] = source
         backgroundCache.removeAll { $0.id == id }
     }
@@ -549,10 +560,168 @@ final class Photos {
               name.utf8.count <= 256, name != ".", name != "..",
               name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)) == nil
         else { throw Failure("背景图片名称不合法，请使用不含路径的简短名称。") }
-        let thumb = try Format.png.encode(original.upright(limit: 192))
+        let thumb: Data
+        if name == Self.materialName, original.isPNG,
+           (try? AIGenImage.checkPNG(original.input.data,width:original.width,height:original.height)) != nil {
+            thumb = try AIGenImage.materialThumbnail(AIGenPNG(data:original.input.data,width:original.width,
+                                                             height:original.height)).data
+        } else { thumb = try Format.png.encode(original.upright(limit: 192)) }
         return ["id": id, "name": name, "sha256": original.sha256,
                 "width": original.width, "height": original.height,
                 "thumb": dataPrefix + thumb.base64EncodedString()]
+    }
+
+    // The service supplies a native directory, never a path from a receipt.
+    // Keep both parents open until publication or rollback has finished.
+    private static let materialName = "素材背景.png"
+    private struct MaterialFolder {
+        static let unsafe = AIError("UNSAFE","素材背景目录或文件身份异常，已停止操作。")
+        static let storage = AIError("STORAGE","无法安全写入素材背景，请检查磁盘空间和权限。")
+        let url: URL
+        let parent, fd: Int32
+        let home, directory: stat
+
+        static func same(_ a: stat, _ b: stat) -> Bool {
+            a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_mode == b.st_mode && a.st_uid == b.st_uid
+        }
+
+        static func access<T>(_ target: URL, create: Bool, operation: (MaterialFolder) throws -> T) throws -> T {
+            let name = "material-backgrounds"
+            guard target.isFileURL, (target.host ?? "").isEmpty, target.lastPathComponent == name,
+                  !target.pathComponents.contains(".."), !target.path.utf8.contains(0) else { throw unsafe }
+            let path = target.path
+            let physical = path.hasPrefix("/tmp/") || path.hasPrefix("/var/") ? "/private"+path : path
+            let url = URL(fileURLWithPath:physical,isDirectory:true)
+            let root = url.deletingLastPathComponent()
+            do { try Stage4Data.validate(root) } catch { throw unsafe }
+            let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
+            let parent = Darwin.open(root.path,flags)
+            guard parent >= 0 else { throw unsafe }
+            defer { close(parent) }
+            var home = stat(), before = stat(), directory = stat()
+            guard fstat(parent,&home) == 0, home.st_uid == geteuid() else { throw unsafe }
+            if create, mkdirat(parent,name,0o700) != 0 && errno != EEXIST { throw storage }
+            guard fstatat(parent,name,&before,AT_SYMLINK_NOFOLLOW) == 0,
+                  before.st_mode & S_IFMT == S_IFDIR, before.st_mode & 0o7777 == 0o700,
+                  before.st_uid == geteuid(), before.st_dev == home.st_dev else { throw unsafe }
+            let fd = openat(parent,name,flags)
+            guard fd >= 0 else { throw unsafe }
+            defer { close(fd) }
+            guard fstat(fd,&directory) == 0, same(before,directory) else { throw unsafe }
+            let folder = MaterialFolder(url:url,parent:parent,fd:fd,home:home,directory:directory)
+            guard folder.current() else { throw unsafe }
+            return try operation(folder)
+        }
+
+        func current() -> Bool {
+            let root = Darwin.open(url.deletingLastPathComponent().path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW_ANY)
+            guard root >= 0 else { return false }
+            defer { close(root) }
+            var h = stat(), d = stat()
+            return fstat(root,&h) == 0 && Self.same(home,h) &&
+                fstatat(root,url.lastPathComponent,&d,AT_SYMLINK_NOFOLLOW) == 0 && Self.same(directory,d)
+        }
+
+        func matches(_ name: String, _ file: stat) -> Bool {
+            var live = stat()
+            return current() && fstatat(fd,name,&live,AT_SYMLINK_NOFOLLOW) == 0 &&
+                Self.same(live,file) && live.st_mode & S_IFMT == S_IFREG && live.st_nlink == 1 &&
+                live.st_uid == geteuid() && live.st_mode & 0o7777 == 0o600 && live.st_dev == home.st_dev &&
+                live.st_size == file.st_size &&
+                live.st_ctimespec.tv_sec == file.st_ctimespec.tv_sec &&
+                live.st_ctimespec.tv_nsec == file.st_ctimespec.tv_nsec &&
+                live.st_mtimespec.tv_sec == file.st_mtimespec.tv_sec &&
+                live.st_mtimespec.tv_nsec == file.st_mtimespec.tv_nsec
+        }
+
+        func read(_ name: String, _ file: stat) throws -> Data {
+            guard file.st_size >= 0, file.st_size <= 96*1024*1024, matches(name,file) else { throw Self.unsafe }
+            let input = openat(fd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)
+            guard input >= 0 else { throw Self.unsafe }
+            let handle = FileHandle(fileDescriptor:input,closeOnDealloc:true)
+            defer { try? handle.close() }
+            var opened = stat()
+            guard fstat(input,&opened) == 0, Self.same(file,opened), opened.st_nlink == 1,
+                  opened.st_size == file.st_size else { throw Self.unsafe }
+            let bytes = try handle.read(upToCount:Int(file.st_size)+1) ?? Data()
+            guard bytes.count == file.st_size, matches(name,file) else { throw Self.unsafe }
+            return bytes
+        }
+
+        func publish(_ png: AIGenPNG, digest: String, as leaf: String) throws -> stat {
+            var path = ".yj-\(UUID().uuidString).tmp"
+            let writer = openat(fd,path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)
+            guard writer >= 0 else { throw Self.storage }
+            defer { close(writer) }
+            var installed = false, written = 0
+            defer {
+                // Even for a short write, remove only this inode with the exact
+                // prefix written by us. Never clean a replaced directory or link.
+                var st = stat()
+                if !installed, fstat(writer,&st) == 0, st.st_size == written,
+                   let bytes = try? read(path,st), bytes == png.data.prefix(written), matches(path,st) {
+                    _ = unlinkat(fd,path,0)
+                }
+            }
+            try png.data.withUnsafeBytes { raw in
+                while written < raw.count {
+                    let n = Darwin.write(writer,raw.baseAddress!+written,raw.count-written)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { throw Self.storage }
+                    written += n
+                }
+            }
+            var file = stat()
+            guard fsync(writer) == 0, fstat(writer,&file) == 0, file.st_size == written else { throw Self.storage }
+            let check = try read(path,file)
+            guard ProjectDisk.digest(check) == digest else { throw Self.storage }
+            try AIGenImage.checkPNG(check,width:png.width,height:png.height)
+            guard matches(path,file), renameatx_np(fd,path,fd,leaf,UInt32(RENAME_EXCL)) == 0 else { throw Self.storage }
+            path = leaf
+            guard fsync(fd) == 0, fstat(writer,&file) == 0, matches(leaf,file),
+                  ProjectDisk.digest(try read(leaf,file)) == digest, matches(leaf,file) else { throw Self.storage }
+            installed = true
+            return file
+        }
+    }
+
+    func registerMaterialBackground(_ png: AIGenPNG, directory: URL) throws -> Object {
+        let thumb = try AIGenImage.materialThumbnail(png)
+        let name = Self.materialName, id = "bg-"+UUID().uuidString
+        let leaf = UUID().uuidString+".png", digest = ProjectDisk.digest(png.data)
+        guard backgrounds[id] == nil, thumb.data.count <= 256*1024 else { throw MaterialFolder.storage }
+        let asset: Object = ["id":id,"name":name,"sha256":digest,"width":png.width,"height":png.height,
+                             "thumb":dataPrefix+thumb.data.base64EncodedString()]
+        do {
+            return try MaterialFolder.access(directory,create:true) { folder in
+                let url = folder.url.appendingPathComponent(leaf)
+                let file = try folder.publish(png,digest:digest,as:leaf)
+                setBackgroundSource(ProjectSource(url:url,sha256:digest,name:name),id:id)
+                pendingMaterial = PendingMaterial(asset:asset,url:url,home:folder.home,directory:folder.directory,file:file)
+                return asset
+            }
+        } catch let e as AIError { throw e }
+        catch { throw MaterialFolder.storage }
+    }
+
+    // Only the most recent undelivered asset can be withdrawn. Rebinding or
+    // replacing project sources retires the rollback capability, never the file.
+    func rollbackMaterialBackground(_ asset: Object) {
+        guard let p = pendingMaterial, NSDictionary(dictionary:p.asset).isEqual(to:asset),
+              let id = p.asset["id"] as? String, let source = backgrounds[id], source.url == p.url,
+              source.sha256 == p.asset["sha256"] as? String,
+              !backgrounds.contains(where:{ $0.key != id && $0.value.url == p.url }),
+              !files.values.contains(where:{ $0.url == p.url }) else { return }
+        pendingMaterial = nil
+        backgrounds.removeValue(forKey:id)
+        backgroundCache.removeAll { $0.id == id }
+        try? MaterialFolder.access(p.url.deletingLastPathComponent(),create:false) { folder in
+            let leaf = p.url.lastPathComponent
+            guard MaterialFolder.same(folder.home,p.home), MaterialFolder.same(folder.directory,p.directory),
+                  ProjectDisk.digest(try folder.read(leaf,p.file)) == source.sha256,
+                  folder.matches(leaf,p.file) else { return }
+            _ = unlinkat(folder.fd,leaf,0)
+        }
     }
 
     func openBackground(_ url: URL) throws -> Object {
@@ -563,9 +732,33 @@ final class Photos {
         return ["asset": result]
     }
 
+    // Reopen a managed copy through its directory, never through a new path
+    // lookup after validation. Keep ordinary legacy background imports intact.
+    private func backgroundOriginal(_ source: ProjectSource) throws -> Original {
+        let url = source.url, folder = url.deletingLastPathComponent()
+        guard source.name == Self.materialName else { return try Original(url,auxiliary:true) }
+        let bytes: Data
+        if folder.lastPathComponent == "material-backgrounds" {
+            bytes = try MaterialFolder.access(folder,create:false) { directory in
+                var st = stat()
+                let name = url.lastPathComponent
+                guard fstatat(directory.fd,name,&st,AT_SYMLINK_NOFOLLOW) == 0 else { throw MaterialFolder.unsafe }
+                return try directory.read(name,st)
+            }
+        } else if folder.lastPathComponent == "backgrounds", url.lastPathComponent == source.sha256 {
+            bytes = try ProjectDisk.read(url,limit:96*1024*1024)
+        } else {
+            return try Original(url,auxiliary:true)
+        }
+        let original = try Original(url,auxiliary:true,verifiedBytes:bytes)
+        guard original.sha256 == source.sha256 else { throw MaterialFolder.unsafe }
+        try AIGenImage.checkPNG(bytes,width:original.width,height:original.height)
+        return original
+    }
+
     // Also accepts extensionless portable assets. Never register before the project commits.
     func verifyBackground(_ source: ProjectSource, id: String, name: String) throws -> Object {
-        let original = try Original(source.url, auxiliary:true)
+        let original = try backgroundOriginal(source)
         guard original.sha256 == source.sha256 else {
             throw Failure("背景图片内容与工程记录不一致，请重新选择原背景图。")
         }
@@ -575,7 +768,7 @@ final class Photos {
     // Re-read the container even on cache hits. Decode the same verified bytes on a miss.
     private func checkedBackground(_ ref: BackgroundAssetRef, outfit: Bool = false) throws -> Original {
         guard let source = backgrounds[ref.id], source.sha256 == ref.sha256,
-              let original = try? Original(source.url, auxiliary:true), original.sha256 == ref.sha256 else {
+              let original = try? backgroundOriginal(source), original.sha256 == ref.sha256 else {
             if outfit {
                 throw Failure("换装参考图「\(ref.name)」缺失或内容已变更，请重新定位参考图或关闭换装层后再导出。")
             }
@@ -720,32 +913,112 @@ final class Photos {
         return try Pro.precise(base,v:v,pro:edits as Any? ?? pro,output:output,preview:preview)
     }
 
+    // The professional groups are defined by presence, not by their effect.
+    // The bridge checks the requested look before interpolation (including 0%).
+    private static let colorFields: Set<String> = [
+        "whites","blacks","vibrance","curves","hsl","texture","clarity","sharpen",
+        "lumaNoise","chromaNoise","dehaze","grain","vignette","lut"
+    ]
+    private static func professional(_ raw: Any?) -> Bool {
+        guard let pro = raw as? Object else { return false }
+        return !colorFields.isDisjoint(with:pro.keys)
+    }
+
+    // A UI step may include neutral frame and layer defaults. Use the same
+    // neutrality test as Pro.precise instead of checking for an empty dictionary.
+    private static func basicOnly(_ raw: Any?) throws -> Bool {
+        guard var edits = raw as? Object else { return true }
+        edits.removeValue(forKey:"generated")
+        guard !professional(edits) else { return false }
+        return try edits.isEmpty || Pro.preservesLayers(v:Array(repeating:0,count:10),pro:edits)
+    }
+
+    // Generated PNGs render in a short-lived Photos instance. The source's
+    // precision restriction survives this change of base.
+    private var inheritedPrecision = false
+    private func checkColor(_ original: Original, pro: Any?, layer: Any? = nil,
+                            format: Format, icc: String) throws {
+        let step = layer as? Object
+        let groups = step?["groups"] as? [String]
+        guard Self.professional(pro) || Self.professional(step?["basePro"]) ||
+              Self.professional(step?["targetPro"]) || groups?.contains(where:{ $0 != "basic" }) == true
+        else { return }
+        if inheritedPrecision || original.input.precision.needs8BitConfirmation {
+            throw AIError("PRECISION","高位深原片仅支持基础八项，不能套用专业调色或色表。")
+        }
+        if format == .tiff16 || icc != "srgb" {
+            throw AIError("PRECISION","专业调色和色表不支持此输出，请改用 sRGB PNG 或 JPEG。")
+        }
+    }
+
+    private static func previewPayload(_ image: CGImage, composite: Bool = false) throws -> Object {
+        let scaled: CGImage
+        let edge = max(image.width,image.height)
+        if edge > 1600 || composite {
+            // PSD composites use straight alpha even when already proxy-sized.
+            func side(_ n: Int) -> Int { max(1,(n*min(1600,edge)+edge/2)/edge) }
+            guard let small = try bitmap(image,width:side(image.width),height:side(image.height)).makeImage()
+            else { throw Failure("无法缩放预览。") }
+            scaled = small
+        } else { scaled = image }
+        let png = try Format.png.encode(scaled)
+        guard png.count <= 16*1024*1024 else { throw Failure("预览图超过 16 MiB。") }
+        return ["src":dataPrefix + png.base64EncodedString(),"width":scaled.width,"height":scaled.height]
+    }
+
+    func colorPreview(id: String, v: [Int], pro: Object, format: String,
+                      bg: RGBColor?, watermark: Any?) throws -> Object {
+        guard format == "png" || format == "jpeg" else { throw AIError.invalid }
+        return try fullPreview(id:id,v:v,pro:pro,format:format == "png" ? .png : .jpeg,
+                               bg:bg,watermark:watermark,legacy:false)
+    }
+
+    private func fullPreview(id: String, v: Any?, pro: Any?, format: Format,
+                             bg: RGBColor?, watermark: Any?, legacy: Bool) throws -> Object {
+        let (entry,original) = try verified(id)
+        try checkColor(original,pro:pro,format:format,icc:"srgb")
+        if let g = try generatedBase(id,pro,verifiedEntry:entry) {
+            g.photos.inheritedPrecision = original.input.precision.needs8BitConfirmation
+            return try g.photos.fullPreview(id:id,v:v,pro:g.pro,format:format,bg:bg,watermark:watermark,legacy:legacy)
+        }
+        let doc = try original.document(pro)
+        let mark = try OutputOptions(["watermark":watermark ?? NSNull()]).watermark
+        let item: Object = ["id":id,"v":v ?? NSNull(),"pro":pro ?? NSNull()]
+        var result = try autoreleasepool {
+            let image = try pixels(id,item,original,doc,mark,watermarkImage(mark),format,bg,true,.standard,
+                                   colorCandidate:!legacy)
+            return try Self.previewPayload(image)
+        }
+        if legacy, Pro.mayWarnExpand(pro) {
+            let analysis = try analysisForEdit(id,base:original.upright(limit:1600,document:doc),pro:pro)
+            result["expandWarning"] = Pro.expandWarning(pro,analysis:analysis)
+        }
+        return result
+    }
+
     func preview(id: String, v: Any?, pro: Any?, watermark: Any? = nil, icc: String = "srgb",
                  format: String? = nil, bg: RGBColor? = nil, flattenPSD: Bool = false) throws -> Object {
+        if flattenPSD && format != "psd" { throw Failure("只有 PSD 预览可以选择合并源图层。") }
+        let color = try ExportColor(["icc":icc])
+        guard let target = Format(rawValue:format ?? "png") else { throw Failure("导出格式无效。") }
+        let professional = Self.professional(pro)
+        if color.icc == "srgb", target == .png || target == .jpeg {
+            let wideBasic = try needs8BitConfirmation(id) && Self.basicOnly(pro)
+            if professional || wideBasic {
+                return try fullPreview(id:id,v:v,pro:pro,format:target,bg:bg,watermark:watermark,legacy:true)
+            }
+        } else if professional {
+            try checkColor(verified(id).1,pro:pro,format:target,icc:color.icc)
+        }
         if let g = try generatedBase(id,pro) {
             return try g.photos.preview(id:id,v:v,pro:g.pro,watermark:watermark,icc:icc,
                                         format:format,bg:bg,flattenPSD:flattenPSD)
         }
-        if flattenPSD && format != "psd" { throw Failure("只有 PSD 预览可以选择合并源图层。") }
-        let color = try ExportColor(["icc":icc])
-        if let format, Format(rawValue:format) == nil { throw Failure("导出格式无效。") }
         try WatermarkRender.validate(watermark)
         let asset = try watermarkImage(watermark)
         let jpeg = format == "jpeg" && bg != nil
         func payload(_ image: CGImage) throws -> Object {
-            let scaled: CGImage
-            let edge = max(image.width,image.height)
-            if edge > 1600 || format == "psd" {
-                // PSD composites are straight RGBA in the target ICC, even at proxy size.
-                let k = min(1,1600.0/Double(edge))
-                guard let small = try bitmap(image,width:max(1,Int((Double(image.width)*k).rounded())),
-                                             height:max(1,Int((Double(image.height)*k).rounded()))).makeImage()
-                else { throw Failure("无法缩放预览。") }
-                scaled = small
-            } else { scaled = image }
-            let png = try Format.png.encode(scaled)
-            guard png.count <= 16*1024*1024 else { throw Failure("预览图超过 16 MiB。") }
-            return ["src":dataPrefix + png.base64EncodedString(),"width":scaled.width,"height":scaled.height]
+            try Self.previewPayload(image,composite:format == "psd")
         }
         func composite(_ doc: PSDDocument) throws -> CGImage {
             let output = try preparedPSD(doc,mark:watermark as? Object,asset:asset)
@@ -905,9 +1178,12 @@ final class Photos {
     // One full-size image path for print and raster exports, including PSD edits.
     private func pixels(_ id: String, _ item: Object, _ original: Original, _ doc: PSDDocument?,
                         _ mark: Object?, _ asset: CGImage?, _ format: Format, _ bg: RGBColor?,
-                        _ requireBgForTransparent: Bool, _ color: ExportColor) throws -> CGImage {
+                        _ requireBgForTransparent: Bool, _ color: ExportColor,
+                        colorCandidate: Bool = false) throws -> CGImage {
         let image: CGImage
-        if original.input.precise || format == .tiff16 || color.icc != "srgb" {
+        let wideBasic = try original.input.precision == .legacyWide &&
+            (colorCandidate || Self.basicOnly(item["pro"]))
+        if original.input.precise || inheritedPrecision || wideBasic || format == .tiff16 || color.icc != "srgb" {
             let result = try autoreleasepool {
                 let base = try preciseBase(original,document:doc,v:item["v"],pro:item["pro"],
                                            output:color.icc,preview:false)
@@ -920,7 +1196,7 @@ final class Photos {
             if format == .tiff16 {
                 image = result
             } else {
-                if format == .jpeg && bg == nil && (requireBgForTransparent || original.input.precise || doc != nil),
+                if format == .jpeg && bg == nil && (requireBgForTransparent || original.input.precise || wideBasic || inheritedPrecision || doc != nil),
                    try result.hasTransparency() { throw Failure("透明图像导出 JPEG 请先选底色，或改用 PNG / TIFF。") }
                 image = try result.quantized(space:CGColorSpace(name:color.space)!,
                                              fill:format == .jpeg ? (bg ?? .white) : nil)
@@ -931,7 +1207,7 @@ final class Photos {
             let base = try original.upright(document:doc)
             // B04 native guard: transparent source → JPEG requires an explicit fill color.
             if format == .jpeg && bg == nil &&
-                (Pro.isCutoutTransparent(item["pro"]) || ((requireBgForTransparent || doc != nil) && Original.hasTranslucentPixels(base))) {
+                (Pro.isCutoutTransparent(item["pro"]) || ((requireBgForTransparent || doc != nil || Self.professional(item["pro"])) && Original.hasTranslucentPixels(base))) {
                 throw Failure("透明图像导出 JPEG 前必须先选择填充底色，或改用 PNG 保留透明通道。")
             }
             let analysis: PortraitAnalysis? = Pro.needsPortraitAnalysis(item["pro"])
@@ -956,14 +1232,16 @@ final class Photos {
         guard preview || confirm8bit || !original.input.precision.needs8BitConfirmation else {
             throw Failure("请明确确认将高位原片转换为 8 位印刷图像。")
         }
+        // PrintPDF converts the finished sRGB raster to the generic CMYK profile.
+        let target = settings["icc"] as? String ?? "srgb"
+        let color = try ExportColor(["icc":target == "genericCMYK" ? "srgb" : target])
+        try checkColor(original,pro:item["pro"],layer:item["layer"],format:.png,icc:color.icc)
         if let g = try generatedBase(id,item["pro"],verifiedEntry:entry) {
             var edited = item
             edited["pro"] = g.pro
             return try g.photos.printImage(edited,settings:settings,watermark:watermark,
                                            confirm8bit:confirm8bit,preview:preview)
         }
-        let target = settings["icc"] as? String ?? "srgb"
-        let color = try ExportColor(["icc":target == "genericCMYK" ? "srgb" : target])
         let doc = try original.document(item["pro"])
         let mark = try OutputOptions(["watermark":watermark ?? NSNull()]).watermark
         let asset = try watermarkImage(mark)
@@ -977,12 +1255,14 @@ final class Photos {
         let (entry, original) = try verified(id)
         do {
             let image: CGImage
+            try checkColor(original,pro:item["pro"],layer:item["layer"],format:format,icc:color.icc)
             if format != .tiff16 && !color.confirmed && original.input.precision.needs8BitConfirmation {
                 throw Failure("请明确确认导出 8 位副本，或改用 16 位 TIFF。")
             }
             if let g = try generatedBase(id,item["pro"],verifiedEntry:entry) {
                 var edited = item
                 edited["pro"] = g.pro
+                g.photos.inheritedPrecision = original.input.precision.needs8BitConfirmation
                 let out = try g.photos.render(edited,format:format,bg:bg,requireBgForTransparent:true,
                                               color:color,options:options)
                 return Rendered(data:out.data,width:out.width,height:out.height,stem:ExportNaming.sourceStem(entry.name),
@@ -1158,6 +1438,7 @@ extension Photos {
             guard confirm8bit || !source.input.precision.needs8BitConfirmation else {
                 throw AIError("CONFIRM_8BIT","请先确认将高位图像合并为 8 位 sRGB 生成副本。")
             }
+            try checkColor(source,pro:pro,format:.png,icc:"srgb")
             if let g = try generatedBase(id,pro,verifiedEntry:entry) {
                 return try g.photos.generationBase(id:id,v:v,pro:g.pro,confirm8bit:confirm8bit)
             }

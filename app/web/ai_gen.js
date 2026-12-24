@@ -57,7 +57,7 @@
     let draft = blank(), undo = [], redo = [];
     let outsideProtection = false, revision = 0, mask = null, dimensions = null, maskError = '', maskTimer;
     let confirmPreview8bit = false, showOverlay = true, picking = null;
-    let composing = false;
+    let composing = false, discardPicking = Promise.resolve();
     let tool = 'rect', radius = 0.025, zoom = 1, panX = 0, panY = 0, drag = null;
     const high = ctx.p?.meta?.highPrecision === true || ctx.p?.meta?.bitDepth > 8;
     const lifetime = new AbortController();
@@ -185,6 +185,9 @@
       ++revision;
       abortStroke();
       releasePreview();
+      if (picking?.material) {
+        discardPicking = Promise.resolve(window.MaterialsUI.op('materialDiscardReference',binding)).catch(()=>{});
+      }
       picking = null;
       if (clearReference) releaseReference();
       mask = null;
@@ -394,6 +397,8 @@
       const token = picking = {};
       message = '正在选择参考图…';
       render();
+      await discardPicking;
+      if (!current() || picking !== token) return;
       const result = await window.AICenter.op('aiPickImageReference', binding);
       if (!current() || picking !== token) {
         if (result?.referenceId) void window.AICenter.op('aiClearImageReference', {referenceId: result.referenceId});
@@ -406,6 +411,40 @@
         message = '参考图已选择，仅在本次生成请求中使用。';
       } else message = result?.message || '参考图未能使用。';
       render();
+    }
+
+    async function useMaterialReference(source) {
+      if (!current() || locked() || source.kind !== 'reference') return false;
+      revise({clearReference:true,preflight:false});
+      if (task !== 'changeClothes') {
+        task = 'changeClothes';
+        draft = blank();undo = [];redo = [];
+        outsideProtection = false;confirmPreview8bit = false;dimensions = null;
+        selectionMode = 'selection';state.text = '';
+        resetView();
+      }
+      const token = picking = {material:true};
+      message = '正在读取本地换装参考…';
+      render();
+      const result = await discardPicking.then(() => current() && picking === token
+        ? window.MaterialsUI.op('materialReference',{...binding,...source}) : null).catch(error => ({message:error.message}));
+      if (!current() || picking !== token) {
+        if (result?.referenceId) void window.AICenter.op('aiClearImageReference',{referenceId:result.referenceId});
+        return false;
+      }
+      picking = null;
+      scheduleMask();
+      if (result?.ok && result.referenceId && window.MaterialsUI.png(result.thumb) &&
+          ['width','height','bytes'].every(k=>Number.isInteger(result[k]) && result[k] > 0)) {
+        reference = result;state.referenceId = result.referenceId;
+        message = '素材参考图已载入。生成发送仍由原生面板逐次确认。';
+        render();return true;
+      }
+      if (result?.referenceId) void window.AICenter.op('aiClearImageReference',{referenceId:result.referenceId});
+      message = result?.cancelled ? '已取消选择参考图。' : result?.message || '素材参考图未能使用。';
+      render();
+      if (!result?.cancelled && result?.message) throw Error(result.message);
+      return false;
     }
 
     function clearReference() {
@@ -663,6 +702,8 @@
       if (reference?.thumb) { const image = document.createElement('img'); image.src = reference.thumb; image.alt = '已选参考图'; refRow.append(image); }
       refRow.append(note(reference ? '脱敏参考图 · ' + reference.width + ' × ' + reference.height + ' · ' + reference.bytes + ' 字节' : '未选择参考图'));
       if (task === 'changeClothes' || task === 'backgroundGen') {
+        if (task === 'changeClothes' && ctx.openMaterials)
+          refRow.append(button('从素材中心选…',event => { if (event.isTrusted) ctx.openMaterials(); },locked() || !!picking));
         refRow.append(button('选择参考图…', chooseReference, locked() || !!picking), button('清除参考图', clearReference, locked() || (!reference && !picking)));
         configNote.append(refRow);
       }
@@ -717,11 +758,11 @@
       revise({clearReference: true});
       render();
     };
-    activeMount = {leave, invalidate};
+    activeMount = {leave, invalidate, useMaterialReference, clearReference};
     render();
     if (imagePro && typeof ctx.analyze === 'function') void ctx.analyze();
     return {leave, invalidate};
   }
 
-  window.AIGenUI = Object.freeze({mount, leave: () => activeMount?.leave?.(), invalidate: () => activeMount?.invalidate?.(), tasks: Object.freeze({...TASKS}), isImageProfile});
+  window.AIGenUI = Object.freeze({mount, useMaterialReference:source=>activeMount?.useMaterialReference(source), discardMaterialReference:()=>activeMount?.clearReference(), leave: () => activeMount?.leave?.(), invalidate: () => activeMount?.invalidate?.(), tasks: Object.freeze({...TASKS}), isImageProfile});
 })();

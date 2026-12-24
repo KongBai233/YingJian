@@ -36,6 +36,17 @@ enum ProjectStatePrivacy {
         "temporarypath", "temppath", "previewpath", "referencepath", "resultpath", "generationpath",
         "prompttokens", "completiontokens", "totaltokens", "model", "elapsedms"
     ]
+    private static let materialKeys: Set<String> = [
+        "material", "materials", "materialid", "materialroot", "materialrootid", "materialentry",
+        "materialentryid", "materialversion", "materialcategory", "materialkind", "materiallicense",
+        "sourcehash", "sourcesha256", "sourcename", "originalfilename", "sourcefilename", "rootid",
+        "entryid", "referenceslot", "licensenote", "license", "permissionnote",
+        "authorizationnote", "username", "receipt", "scanid", "rootpath", "relativecomponents",
+        "assetindex", "repository", "thumbcache"
+    ]
+    static let materialBackgroundName = "素材背景.png"
+    private static let materialAssetKeys: Set<String> = ["id", "name", "sha256", "width", "height"]
+
     private static let privateKeys: Set<String> = [
         "src", "thumb", "px", "pixelcache", "pixeldata", "imagedata", "dataurl",
         "analysis", "analysisp", "portraitcache", "previewcache", "landmarks", "personmask",
@@ -53,6 +64,7 @@ enum ProjectStatePrivacy {
     }
 
     static func localState(_ input: Object, backgrounds: inout [String: BackgroundAssetRef]) throws -> Object {
+        try checkColor(input)
         let raw = try withoutAI(input, depth: 0) as? Object ?? [:]
         var state = raw.filter { !privateField($0.key) }
         state.removeValue(forKey: "flattenPSD")
@@ -104,6 +116,52 @@ enum ProjectStatePrivacy {
             state[key] = try editingSteps(value, depth: 0, backgrounds: &backgrounds)
         }
         return state
+    }
+
+    static func checkColor(_ input: Object) throws {
+        let tables: [Object]
+        if let stored = input["tables"] {
+            guard let list = stored as? [Object] else { throw Failure("工程色表清单无效。") }
+            tables = list
+        } else { tables = [] }
+        try ColorRecipe.checkTables(tables)
+
+        func verify(_ value: Any, depth: Int) throws {
+            guard depth <= 48 else { throw Failure("工程记录嵌套过深，无法保存或恢复。") }
+            if let object = value as? Object {
+                let pro = object["pro"] as? Object
+                if (object["layer"] != nil && !(object["layer"] is NSNull)) || pro?["lut"] != nil {
+                    try ColorRecipe.verifyStep(object, tables: tables)
+                }
+                if let asset = (pro?["cutout"] as? Object)?["bgAsset"] as? Object,
+                   asset["name"] as? String == materialBackgroundName {
+                    try checkMaterialAsset(asset)
+                }
+                if let asset = (pro?["outfit"] as? Object)?["bgAsset"] as? Object,
+                   asset["name"] as? String == materialBackgroundName {
+                    throw Failure("素材换装参考不能写入工程。")
+                }
+                for (key, child) in object where key != "lut" && key != "tables" && key != "layer" {
+                    try verify(child, depth: depth + 1)
+                }
+            } else if let values = value as? [Any], !(value is [NSNumber]) {
+                for child in values { try verify(child, depth: depth + 1) }
+            }
+        }
+        try verify(input, depth: 0)
+    }
+
+    private static func checkMaterialAsset(_ asset: Object) throws {
+        guard Set(asset.keys) == materialAssetKeys,
+              let id = asset["id"] as? String, id.hasPrefix("bg-"), id.utf8.count == 39,
+              UUID(uuidString: String(id.dropFirst(3))) != nil,
+              let digest = asset["sha256"] as? String, ProjectDisk.isDigest(digest),
+              let w = asset["width"] as? NSNumber, let h = asset["height"] as? NSNumber,
+              CFGetTypeID(w) != CFBooleanGetTypeID(), CFGetTypeID(h) != CFBooleanGetTypeID(),
+              w.doubleValue == Double(w.intValue), h.doubleValue == Double(h.intValue),
+              (1...8192).contains(w.intValue), (1...8192).contains(h.intValue)
+        else { throw Failure("素材背景引用无效，请从素材中心重新选择。") }
+        try AIGenImage.checkCanvas(w.intValue, h.intValue)
     }
 
     private static func checkExportOptions(_ options: Object,
@@ -175,13 +233,8 @@ enum ProjectStatePrivacy {
                         pro[key] = cleaned
                         if let cleaned { layerSettings[key] = cleaned }
                     } else if key == "lut" {
-                        if var lut = val as? Object {
-                            for lk in Array(lut.keys) where lk != "values" {
-                                if privateField(lk) { lut.removeValue(forKey: lk) }
-                                else if let lv = lut[lk] { lut[lk] = try cleanEdit(lv, depth: 0) }
-                            }
-                            pro[key] = lut
-                        }
+                        // ColorRecipe already checked the raw inline table or reference.
+                        pro[key] = val
                     } else {
                         pro[key] = try cleanEdit(val, depth: 0)
                     }
@@ -373,7 +426,12 @@ enum ProjectStatePrivacy {
             var result: Object = [:]
             for (key, child) in object {
                 let normalized = normalizedField(key)
-                guard !aiKeys.contains(normalized) else { continue }
+                guard !aiKeys.contains(normalized), !materialField(normalized) else { continue }
+                if key == "layer" || key == "lut" || (key == "tables" && depth == 0) {
+                    // These closed objects were validated before filtering.
+                    result[key] = child
+                    continue
+                }
                 if normalized == "generated" {
                     if field == "pro", key == "generated" { result[key] = child }
                     continue
@@ -385,6 +443,8 @@ enum ProjectStatePrivacy {
                 if normalized == "token", !(field == "jobs" && key == "token" && object["kind"] as? String == "export") {
                     continue
                 }
+                if let string = child as? String, privateString(string),
+                   !(field == "rows" && key == "file") { continue }
                 result[key] = try withoutAI(child, depth: depth + 1, field: key)
             }
             return result
@@ -398,11 +458,15 @@ enum ProjectStatePrivacy {
     private static func privateField(_ key: String) -> Bool {
         let normalized = normalizedField(key)
         return normalized.hasSuffix("token") || normalized.hasSuffix("path") || normalized.hasSuffix("url") ||
-            transientField(key) || privateKeys.contains(normalized) || aiKeys.contains(normalized) || privateString(key)
+            transientField(key) || materialField(normalized) || privateKeys.contains(normalized) || aiKeys.contains(normalized) || privateString(key)
+    }
+
+    private static func materialField(_ key: String) -> Bool {
+        materialKeys.contains(key) || key.hasPrefix("material") || key.hasPrefix("reference")
     }
 
     private static func normalizedField(_ key: String) -> String {
-        key.lowercased().filter { $0.isLetter || $0.isNumber }
+        key.precomposedStringWithCompatibilityMapping.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
     private static func transientField(_ key: String) -> Bool {

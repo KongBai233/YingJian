@@ -318,7 +318,12 @@ final class ProjectStore {
     }
 
     func perform(_ op: String, data: Object, urls: [URL]) throws -> Object {
-        try withIndex { index in
+        if op == "checkColorState" {
+            guard urls.isEmpty, Set(data.keys) == ["state"], let state = data["state"] as? Object
+            else { throw AIError.invalid }
+            return try checkColorState(state)
+        }
+        return try withIndex { index in
             switch op {
             case "newProject": return try newProject(index: index)
             case "saveProject", "saveProjectAs", "portableProject":
@@ -443,6 +448,99 @@ final class ProjectStore {
         return ProjectDisk.digest(data)
     }
 
+    // This is also used before the first preview. It must never create an
+    // index, allocate a project, or write a lock file.
+    func checkColorAccess() throws {
+        let refused = AIError("READ_ONLY", "当前工程或索引不可写或已变更，请检查权限后重新打开工程。")
+        do {
+            let home = directory.deletingLastPathComponent()
+            try Stage4Data.validate(home)
+            try checkActiveManifest()
+            if let file = active.entry.location {
+                let manifest = try ProjectLocation.registered(file).manifest
+                guard active.manifestDigest != nil,
+                      faccessat(AT_FDCWD, manifest.path, W_OK, AT_EACCESS) == 0,
+                      faccessat(AT_FDCWD, manifest.deletingLastPathComponent().path, W_OK | X_OK, AT_EACCESS) == 0
+                else { throw refused }
+            }
+            let index = URL(fileURLWithPath: Stage4Data.physical(directory), isDirectory: true)
+            if try ProjectDisk.exists(index) {
+                try ProjectDisk.directory(index)
+                guard faccessat(AT_FDCWD, index.path, W_OK | X_OK, AT_EACCESS) == 0 else { throw refused }
+                let lock = index.appendingPathComponent(".lock")
+                if try ProjectDisk.exists(lock) {
+                    try ProjectDisk.regular(lock)
+                    guard faccessat(AT_FDCWD, lock.path, W_OK, AT_EACCESS) == 0 else { throw refused }
+                }
+                let actual = try readEntry(active.entry.key, index: index)?.digest
+                guard actual == active.entryDigest else { throw refused }
+            } else if active.entryDigest != nil || faccessat(AT_FDCWD, Stage4Data.physical(home), W_OK | X_OK, AT_EACCESS) != 0 {
+                throw refused
+            }
+        } catch { throw refused }
+    }
+
+    private func checkColorState(_ state: Object) throws -> Object {
+        try checkColorAccess()
+        do {
+            var entry = active.entry
+            let document = try prepare(state, entry: &entry)
+            _ = try ProjectDisk.encode(document.object, format: ProjectDisk.projectFormat)
+            let portable = ProjectPortableState(document.state)
+            let projection = try ProjectDocument(identity: document.identity, state: portable.state,
+                                                 fingerprints: document.fingerprints)
+            _ = try ProjectDisk.encode(projection.object, format: ProjectDisk.projectFormat)
+            if let manifest = active.manifestDigest, !portable.localJobs.isEmpty {
+                entry.portableJobs[manifest] = portable.localJobs
+            }
+            if entry.location == nil { entry.automatic = document }
+            _ = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat)
+            try checkColorAccess()
+            return ["ok": true]
+        } catch let error as AIError { throw error }
+        catch let error as Failure {
+            if error.message.contains("过大") { throw AIError("LIMIT", error.message) }
+            throw AIError("INVALID", error.message)
+        } catch { throw AIError.invalid }
+    }
+
+    private func checkAdvancedSources(_ document: ProjectDocument, entry: ProjectEntry) throws {
+        let ids = Set(document.photos.map(\.id))
+        var advanced = Set<String>()
+        func walk(_ value: Any, photoID: String?) throws {
+            if let object = value as? Object {
+                let photoID = object["id"] as? String ?? photoID
+                if let groups = (object["layer"] as? Object)?["groups"] as? [String],
+                   groups.contains(where: { $0 != "basic" }) {
+                    guard let photoID else { throw AIError.invalid }
+                    if ids.contains(photoID) { advanced.insert(photoID) }
+                }
+                for (key, child) in object where !["pro", "layer", "tables", "lut"].contains(key) {
+                    try walk(child, photoID: photoID)
+                }
+            } else if let values = value as? [Any], !(value is [NSNumber]) {
+                for child in values { try walk(child, photoID: photoID) }
+            }
+        }
+        try walk(document.state, photoID: nil)
+        for photo in document.photos where advanced.contains(photo.id) {
+            try autoreleasepool {
+                let digest = document.fingerprint(for: photo)
+                var candidates = try sources(for: photo, fingerprint: digest, entry: entry)
+                if let source = photos.projectSource(photo.id) { candidates.insert(source, at: 0) }
+                for source in candidates {
+                    guard let bytes = try? LocalFile.readSelected(source.url, limit: ProjectDisk.originalLimit),
+                          ProjectDisk.digest(bytes) == digest, let image = try? MainImage(bytes) else { continue }
+                    guard image.depth <= 8, !image.precise else {
+                        throw AIError("PRECISION", "高精度照片仅支持基础八项，未更改照片。")
+                    }
+                    return
+                }
+                throw AIError("MISSING", "工程原片缺失或内容已变更，请重新定位后再编辑。")
+            }
+        }
+    }
+
     private func prepare(_ state: Object, entry: inout ProjectEntry) throws -> ProjectDocument {
         let list = try ProjectPhoto.list(from: state)
         var fingerprints = [String: String]()
@@ -466,11 +564,30 @@ final class ProjectStore {
             }
         }
         let document = try ProjectDocument(identity: entry.identity, state: state, fingerprints: fingerprints)
+        try checkAdvancedSources(document, entry: entry)
         for ref in document.backgrounds.values {
             let prior = active.document?.backgrounds[ref.id]
             let imported = photos.backgroundSource(ref.id)
             guard (prior?.sha256 ?? imported?.sha256) == ref.sha256 else {
                 throw Failure("背景图片「\(ref.name)」未在当前工程登记或指纹不符，请重新导入。")
+            }
+            if let imported, imported.name == ProjectStatePrivacy.materialBackgroundName,
+               ref.name != ProjectStatePrivacy.materialBackgroundName {
+                throw Failure("素材背景只能用清洗后的素材引用保存。")
+            }
+            if ref.name == ProjectStatePrivacy.materialBackgroundName {
+                var candidates = backgroundSources(ref, entry: active.entry)
+                if let imported { candidates.insert(imported, at: 0) }
+                if prior == nil {
+                    guard let fresh = imported, try isPrivateMaterialBackground(fresh.url) else {
+                        throw Failure("素材背景未在本机清洗资产目录登记，请重新选择。")
+                    }
+                }
+                if prior == nil || !candidates.isEmpty {
+                    guard candidates.contains(where: { (try? verifyMaterialBackground($0)) != nil }) else {
+                        throw Failure("素材背景缺失、内容已变更或未经清洗，请重新定位。")
+                    }
+                }
             }
             // In a portable package the embedded path is relative. Only explicit
             // relinks should override it after moving the package.
@@ -778,6 +895,7 @@ final class ProjectStore {
         let source = ProjectSource(url: url, sha256: digest, name: name)
         let asset: Object
         do {
+            if name == ProjectStatePrivacy.materialBackgroundName { _ = try verifyMaterialBackground(source) }
             asset = try photos.verifyBackground(source, id: id, name: name)
         } catch {
             throw Failure("所选文件无法读取或与背景图片「\(name)」内容不符，请重新选择原背景图。")
@@ -804,6 +922,33 @@ final class ProjectStore {
         }
     }
 
+    private func isPrivateMaterialBackground(_ url: URL) throws -> Bool {
+        let parent = url.deletingLastPathComponent()
+        let home = directory.deletingLastPathComponent()
+        let expected = URL(fileURLWithPath: Stage4Data.physical(home), isDirectory: true)
+            .appendingPathComponent("material-backgrounds", isDirectory: true)
+        let trusted = try LocalFile.openPath(expected)
+        defer { close(trusted) }
+        let found = try LocalFile.openPath(parent)
+        defer { close(found) }
+        let info = try LocalFile.info(trusted)
+        return info.st_uid == geteuid() && info.st_mode & 0o777 == 0o700 &&
+            (try? LocalFile.sameNode(info, LocalFile.info(found))) == true &&
+            url.pathExtension == "png" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil
+    }
+
+    private func verifyMaterialBackground(_ source: ProjectSource) throws -> Data {
+        let bytes = try LocalFile.readSelected(source.url, limit: 96 * 1024 * 1024)
+        guard ProjectDisk.digest(bytes) == source.sha256, let image = try? MainImage(bytes),
+              image.kind == "png", image.depth == 8, image.orientation == .up,
+              image.width <= 8192, image.height <= 8192 else {
+            throw Failure("素材背景缺失、内容已变更或未经清洗，请重新定位。")
+        }
+        try AIGenImage.checkCanvas(image.width, image.height)
+        try AIGenImage.checkPNG(bytes, width: image.width, height: image.height)
+        return bytes
+    }
+
     private func backgroundSources(_ ref: BackgroundAssetRef, entry: ProjectEntry) -> [ProjectSource] {
         var candidates = [ProjectSource]()
         if let path = entry.backgroundLinks[ref.id]?[ref.sha256] {
@@ -813,7 +958,9 @@ final class ProjectStore {
            (try? ProjectDisk.directory(location.backgrounds)) != nil {
             let file = location.backgrounds.appendingPathComponent(ref.sha256)
             if (try? ProjectDisk.regular(file)) != nil {
-                candidates.append(ProjectSource(url: file, sha256: ref.sha256, name: ref.name))
+                let embedded = ProjectSource(url: file, sha256: ref.sha256, name: ref.name)
+                if ref.name == ProjectStatePrivacy.materialBackgroundName { candidates.insert(embedded, at: 0) }
+                else { candidates.append(embedded) }
             }
         }
         return candidates
@@ -825,6 +972,8 @@ final class ProjectStore {
         for ref in document.backgrounds.values.sorted(by: { $0.id < $1.id }) {
             autoreleasepool {
                 for source in backgroundSources(ref, entry: entry) {
+                    if ref.name == ProjectStatePrivacy.materialBackgroundName,
+                       (try? verifyMaterialBackground(source)) == nil { continue }
                     if let asset = try? photos.verifyBackground(source, id: ref.id, name: ref.name) {
                         sources[ref.id] = source
                         assets.append(asset)
@@ -864,6 +1013,12 @@ final class ProjectStore {
                     }
                     var tried = Set<URL>()
                     for source in candidates where tried.insert(source.url).inserted {
+                        if ref.name == ProjectStatePrivacy.materialBackgroundName {
+                            guard let bytes = try? verifyMaterialBackground(source) else { continue }
+                            try ProjectDisk.write(bytes, to: target)
+                            created.append(target)
+                            return
+                        }
                         guard (try? photos.verifyBackground(source, id: ref.id, name: ref.name)) != nil,
                               let bytes = try? Local.read(source.url, limit: ProjectDisk.originalLimit),
                               ProjectDisk.digest(bytes) == digest else { continue }

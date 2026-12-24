@@ -105,61 +105,171 @@ function layer(title,v,range='all',currentV=zero()) {
 }
 const blend=({base,target,mix})=>base.map((x,i)=>ids.includes(i)?cap(x+(target[i]-x)*mix/100):x);
 
-// Only serialize the eight public parameters. Never persist the source photo or its path.
+const groupFields = {
+  basic: ids.map(i => names[i]),
+  tone: ['whites', 'blacks', 'vibrance'],
+  curves: ['curves'],
+  hsl: ['hsl'],
+  detail: ['texture', 'clarity', 'sharpen', 'lumaNoise', 'chromaNoise', 'dehaze', 'grain', 'vignette'],
+  lut: ['lut'],
+};
+const groups = Object.keys(groupFields);
+const neutralCurve = [0, 64, 128, 192, 255];
+const unsigned = new Set(['sharpen', 'lumaNoise', 'chromaNoise', 'grain']);
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value,k));
+const array = (value, n, check) => Array.isArray(value) && value.length === n && Object.keys(value).length === n && value.every(check);
+const integer = (value, min = -100, max = 100) => Number.isInteger(value) && value >= min && value <= max;
+const validLut = value => exact(value, ['size','values']) && integer(value.size,2,65) &&
+  array(value.values, 3 * value.size ** 3, n => Number.isFinite(n) && n >= 0 && n <= 1);
+const comparable = value => JSON.stringify(value, (_, item) =>
+  item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+    : item);
+const sameValue = (a, b) => a === b || comparable(a) === comparable(b);
+
+const secretPattern = /(?:www\.|\b[a-z0-9-]+\.(?:com|net|org|cn|io|app|dev)\b|\beyJ[a-z0-9_-]{5,}\.[a-z0-9_-]+\.[a-z0-9_-]+|\bbearer\s+[a-z0-9._~+\/-]{8,}|\b(?:bearer|api[ _-]?key|access[ _-]?token|token|password|secret)\s*[=:]|\b(?:sk|gh[pousr]|github_pat|xox[baprs])[-_][a-z0-9_-]{8,}|\bAIza[a-z0-9_-]{30,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|[a-z0-9+_=-]{40,})/iu;
+const ignorableCodePoint = code => code === 0x00ad || code === 0x034f || code === 0x061c ||
+  (code >= 0x115f && code <= 0x1160) || (code >= 0x17b4 && code <= 0x17b5) ||
+  (code >= 0x180b && code <= 0x180f) || (code >= 0x200b && code <= 0x200f) ||
+  (code >= 0x202a && code <= 0x202e) || (code >= 0x2060 && code <= 0x206f) ||
+  (code >= 0xfe00 && code <= 0xfe0f) || code === 0xfeff || code === 0xe0001 ||
+  (code >= 0xe0020 && code <= 0xe007f);
+const hasUnsafeNameCodePoint = value => [...value].some(char => {
+  const code = char.codePointAt(0);
+  return /[\p{Cc}\p{Cf}\p{Cs}]/u.test(char) || ignorableCodePoint(code);
+});
+
 function cleanName(name) {
-  if (typeof name!=='string' || !name.trim() || /[\u0000-\u001f\u007f\ud800-\udfff]/u.test(name))
-    throw new Error('请填写有效的配方名称。');
-  return [...name.trim()].slice(0,64).join('');
+  if (typeof name !== 'string') throw Error('请填写有效的配方名称。');
+  const trimmed = name.trim();
+  if (![...trimmed].length || [...trimmed].length > 64)
+    throw Error('配方名称无效，请使用普通名称。');
+  for (const candidate of [name, name.normalize('NFKC')]) {
+    const clean = candidate.trim();
+    if (!clean || clean === '.' || clean === '..' ||
+        hasUnsafeNameCodePoint(candidate) || /[\/\\:<>∕⁄⧵]/u.test(candidate) ||
+        secretPattern.test(clean))
+      throw Error('配方名称无效，请使用普通名称。');
+  }
+  return trimmed;
 }
-function unpack(b) {
-  if (b?.format!=='YJ-color-1'||Object.keys(b).length!==3||
-      !b.params||Object.keys(b.params).length!==ids.length||!ids.every(i=>{
-    const x=b.params?.[names[i]];
-    return Number.isInteger(x)&&Math.abs(x)<=100;
-  })) throw new Error('配方格式不匹配，请选择有效的 YJ-color-1 文件。');
-  const v=zero();
-  for(const i of ids) v[i]=b.params[names[i]];
-  return {name:cleanName(b.name),v};
+function checkGroup(key, value) {
+  if (key === 'lut') return validLut(value);
+  if (key === 'curves') return array(value,4,row => array(row,5,n => integer(n,0,255)));
+  if (key === 'hsl') return array(value,8,row => array(row,3,n => integer(n)));
+  const fields = groupFields[key];
+  return exact(value,fields) && fields.every(k => integer(value[k],unsigned.has(k) ? 0 : -100));
 }
-function pack({name,v}) {
-  const params=Object.fromEntries(ids.map(i=>[names[i],v[i]]));
-  const rec={format:'YJ-color-1',name:cleanName(name),params};
-  unpack(rec);
-  return rec;
+function checkRecord(record) {
+  if (!exact(record,['format','name','params'])) throw Error('配方字段不完整或包含额外数据。');
+  const name = cleanName(record.name);
+  const {format,params} = record;
+  if (format === 'YJ-color-1' && checkGroup('basic',params)) return {format,name,params};
+  if (format === 'YJ-color-2' && object(params)) {
+    const keys = Object.keys(params);
+    if (keys.length && keys.every(k => groups.includes(k) && checkGroup(k,params[k])))
+      return {format,name,params:Object.fromEntries(groups.filter(k => Object.hasOwn(params,k)).map(k => [k,params[k]]))};
+  }
+  throw Error('配方格式无效，请选择有效的 YJ-color-1 或 YJ-color-2 文件。');
+}
+function unpack(record) {
+  const look = checkRecord(record);
+  const v = zero(), basic = look.format === 'YJ-color-1' ? look.params : look.params.basic;
+  if (basic) for (const i of ids) v[i] = basic[names[i]];
+  const entry = {name:look.name,v};
+  if (look.format === 'YJ-color-2') entry.record = look;
+  return entry;
+}
+function pack({name,v,record,format,params}) {
+  if (format) return checkRecord({format,name,params});
+  if (record) return checkRecord({...record,name});
+  return checkRecord({format:'YJ-color-1',name,params:Object.fromEntries(ids.map(i => [names[i],v[i]]))});
+}
+const paramsOf = look => look.format === 'YJ-color-1' ? {basic:look.params} : look.params;
+function projectGroup(step, group) {
+  const pro = step.pro || {};
+  if (group === 'basic') return Object.fromEntries(ids.map(i => [names[i],step.v[i]]));
+  if (group === 'curves') return pro.curves || Array.from({length:4},() => neutralCurve.slice());
+  if (group === 'hsl') return pro.hsl || Array.from({length:8},() => [0,0,0]);
+  if (group === 'lut') return pro.lut && {size:pro.lut.size,values:pro.lut.values};
+  return Object.fromEntries(groupFields[group].map(key => [key,pro[key] ?? 0]));
+}
+function recipe(name,step,selection) {
+  const params = Object.fromEntries(groups.filter(k => selection.includes(k)).map(k => [k,projectGroup(step,k)]));
+  return checkRecord(selection.length === 1 && selection[0] === 'basic'
+    ? {format:'YJ-color-1',name,params:params.basic} : {format:'YJ-color-2',name,params});
+}
+const controlled = groups.slice(1).flatMap(k => groupFields[k]);
+function layerRecipe(layer) {
+  return recipe(layer.title,{v:layer.target,pro:layer.targetPro},layer.groups || ['basic']);
+}
+function readRecord(text) {
+  if (typeof text !== 'string' || new TextEncoder().encode(text).length > 24*1024*1024)
+    throw Error('配方文件超过大小上限。');
+  const byteLength = new TextEncoder().encode(text).length;
+  const json = text.replace(/^\uFEFF/,'');
+  const record = JSON.parse(json);
+  // The native reader checks the raw format. Also reject repeated decoded keys in bridge fixtures.
+  const scopes = [];
+  for (const match of json.matchAll(/"(?:[^"\\]|\\.)*"(?=\s*:)?|[{}\[\]:]|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    const token = match[0];
+    if (token === '{' || token === '[') {
+      scopes.push(token === '{' ? new Set() : null);
+      if (scopes.length > 12) throw Error('配方嵌套过深。');
+    } else if (token === '}' || token === ']') scopes.pop();
+    else if (token[0] === '"') {
+      let next = match.index + token.length;
+      while (next < json.length && /\s/.test(json[next])) next++;
+      if (json[next] !== ':') continue;
+      const scope = scopes.at(-1), key = JSON.parse(token);
+      if (scope?.has(key)) throw Error('配方含重复字段，未更改滤镜库。');
+      scope?.add(key);
+    } else if (/^-?\d/.test(token) && token.length > 64) throw Error('配方数值过长。');
+  }
+  const result = checkRecord(record);
+  if (!paramsOf(result).lut && byteLength > 128*1024) throw Error('配方文件超过大小上限。');
+  return result;
 }
 async function load() {
-  const response=await call('loadLooks');
-  if (!Array.isArray(response?.looks)) throw new Error('滤镜库读取失败，原文件已保留。');
+  const response = await window.YJ.call('loadLooks');
+  if (!Array.isArray(response?.looks)) throw Error('滤镜库读取失败，原文件已保留。');
   return response.looks.map(unpack);
 }
-let writing=false;
-async function save(name,v) {
-  if(writing) throw new Error('正在保存，请稍候。');
-  writing=true;
+let writing = false;
+async function saveRecord(record) {
+  if (writing) throw Error('正在保存，请稍候。');
+  writing = true;
   try {
-    const look=unpack(pack({name,v}));
-    const all=await load(), used=new Set(all.map(x=>x.name));
-    const stem=[...look.name].slice(0,55).join('');
-    for(let k=2;used.has(look.name);k++) look.name=stem+' ('+k+')';
-    all.unshift(look);
-    await call('saveLooks',{looks:all.map(pack)});
+    const look = checkRecord(record);
+    const all = await window.YJ.load(), used = new Set(all.map(x => x.name));
+    const stem = look.name;
+    for (let k = 2; used.has(look.name); k++) {
+      const suffix = ' (' + k + ')';
+      look.name = [...stem].slice(0,64 - suffix.length).join('') + suffix;
+    }
+    all.unshift(unpack(look));
+    const result = await window.YJ.call('saveLooks',{looks:all.map(pack)});
+    if (result?.ok === false) throw Error(result.message || '滤镜库未保存。');
     return all;
-  } finally { writing=false; }
+  } finally { writing = false; }
 }
+const save = (name,v) => saveRecord(pack({name,v}));
 async function importLook() {
-  const res=await call('importLook');
-  if(res.cancelled) return null;
-  let b;
-  try { b=JSON.parse(res.text.replace(/^\uFEFF/,'')); }
-  catch { throw new Error('配方文件损坏，未更改滤镜库。'); }
-  const {name,v}=unpack(b);
-  // Parsed schema has exactly eleven keys. Count separators in the original
-  // JSON too: duplicate keys (including escaped spellings) disappear in parse().
-  const punctuation=res.text.replace(/"(?:[^"\\]|\\.)*"/g,'');
-  if (punctuation.split(':').length!==4+ids.length)
-    throw new Error('配方含重复字段，未更改滤镜库。');
-  return save(name,v);
+  const res = await window.YJ.call('importLook');
+  if (res.cancelled) return null;
+  if (res.ok === false) throw Error(res.message || '配方文件未读取。');
+  return saveRecord(readRecord(res.text));
 }
-const exportLook=look=>call('exportLook',{text:JSON.stringify(pack(look),null,2)});
-window.YJ=Object.freeze({call,ids,names,zero,looks,val,decode,pixels,processColor,render,estimate,blend,layer,load,save,importLook,exportLook});
+const exportLook = look => {
+  const packed = pack(look);
+  const pretty = JSON.stringify(packed, null, 2);
+  const hasLut = !!paramsOf(packed).lut;
+  const text = hasLut || new TextEncoder().encode(pretty).length > 24 * 1024 * 1024
+    ? JSON.stringify(packed)
+    : pretty;
+  return window.YJ.call('exportLook', {text});
+};
+const color = Object.freeze({pack,unpack,saveRecord,readRecord,recipe,projectGroup,layerRecipe,groups,controlled,paramsOf,validLut,cleanName,sameValue});
+window.YJ=Object.freeze({call,ids,names,zero,looks,val,decode,pixels,processColor,render,estimate,blend,layer,load,save,importLook,exportLook,color});
 })();

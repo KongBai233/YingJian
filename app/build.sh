@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 out=../build
-target="$out/影简-Stage7B1.app"
+target="$out/影简-Stage7B2.app"
 if [[ -L "$out" || -L "$target" ]]; then
     echo '阶段 7 构建目录或应用包不能是符号链接。' >&2
     exit 1
@@ -11,7 +11,34 @@ if [[ -n "$(find web -type l -print -quit)" ]]; then
     echo '工作台目录不能包含符号链接。' >&2
     exit 1
 fi
+for file in ColorRecipe.swift MaterialStore.swift; do
+    [[ -f "native/$file" && -s "native/$file" && ! -L "native/$file" ]] || { echo "原生模块缺失或不安全 $file" >&2; exit 1; }
+done
+licenseHash=bcad8123a23c4d6eb4b3db1d3229c5accb76d544c021a8889fffb0f8498c0282
+[[ -f ../LICENSE && ! -L ../LICENSE && "$(shasum -a 256 ../LICENSE)" == "$licenseHash  ../LICENSE" ]] || {
+    echo '非商用许可文件缺失或内容不符。' >&2; exit 1;
+}
 if [[ "${1:-}" != --native-only ]]; then
+    for file in presets.js assets.js assets.css; do
+        [[ -f "web/$file" && -s "web/$file" && ! -L "web/$file" ]] || { echo "工作台模块缺失或不安全 $file" >&2; exit 1; }
+    done
+    perl -0777 -ne '
+        s/<!--.*?-->//gs;
+        my %pos;
+        while (m{<(script|link)\b([^>]*)>}gi) {
+            my ($tag,$attrs,$at) = (lc($1),$2,pos);
+            my $key = $tag eq "script" ? "src" : "href";
+            next if $tag eq "link" && $attrs !~ /\srel\s*=\s*(["\x27])stylesheet\1/i;
+            next unless $attrs =~ /\s$key\s*=\s*(["\x27])(?:\.\/)?([^"\x27]+)\1/i;
+            my $name = $2;
+            next unless $name =~ /^(?:(?:engine|presets|library|assets|ui)\.js|assets\.css)$/;
+            die "Wrong tag or duplicate resource: $name\n" if exists $pos{$name} || (($name =~ /\.js$/) != ($tag eq "script"));
+            $pos{$name} = $at;
+        }
+        die "Missing modules or invalid load order\n" unless keys(%pos) == 6 &&
+            $pos{"engine.js"} < $pos{"presets.js"} && $pos{"presets.js"} < $pos{"library.js"} &&
+            $pos{"library.js"} < $pos{"assets.js"} && $pos{"assets.js"} < $pos{"ui.js"};
+    ' web/index.html
     if [[ ! -s web/formats.js || ! -s web/formats.css ]] || ! grep -Fq 'src="formats.js"' web/index.html || ! grep -Fq 'href="formats.css"' web/index.html; then
         echo '工作台未加载照片格式与色彩管理模块。' >&2
         exit 1
@@ -31,14 +58,11 @@ if [[ "${1:-}" != --native-only ]]; then
 fi
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.yj-build.XXXXXX")
-bundle="$stage/影简-Stage7B1.app"
+bundle="$stage/影简-Stage7B2.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-if [[ -L ../LICENSE || ! -s ../LICENSE ]]; then
-    echo '缺少非商用许可文件 LICENSE 或存在符号链接。' >&2
-    exit 1
-fi
 cp ../LICENSE "$contents/Resources/LICENSE"
+cmp ../LICENSE "$contents/Resources/LICENSE"
 cp native/Info.plist "$contents/"
 plutil -lint "$contents/Info.plist"
 xcrun swiftc -O -target arm64-apple-macos13 native/*.swift -o "$contents/MacOS/YingJian"
@@ -56,7 +80,7 @@ CSP="$policy" perl -0777 -i -pe '
     s/(<head\b[^>]*>)/$1<meta http-equiv="Content-Security-Policy" content="$ENV{CSP}">/i or die "Missing HTML head";
 ' "$contents/Resources/web/index.html"
 codesign --force --sign - --timestamp=none "$bundle"
-codesign --verify --strict "$bundle"
+codesign --verify --deep --strict "$bundle"
 # Keep the previous bundle outside the new one until verification has succeeded.
 if [[ -e "$target" ]]; then
     [[ ! -L "$target" && -f "$target/Contents/MacOS/YingJian" ]] || exit 1

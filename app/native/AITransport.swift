@@ -542,10 +542,9 @@ extension AITransport {
         try recheck()
         // All frame bytes, manifest fields and spec are immutable local values.
         let list = try manifest(frame,profile:profile,spec:spec,test:test,endpoint:endpoint)
-        if !endpoint.local {
-            guard try confirm(list) else { throw AIError.cancelled }
-            try recheck()
-        }
+        // Local services receive the same private pixels as cloud services.
+        guard try confirm(list) else { throw AIError.cancelled }
+        try recheck()
         let key:String? = try config {
             try checkImage(ticket)
             return profile.hasSecret ? try store.secret(for:profile) : nil

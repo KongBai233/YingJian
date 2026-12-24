@@ -335,14 +335,23 @@ extension AIGenImage {
         } else {
             guard b[24] == 8, color == 2 || color == 6 else { throw bad }
         }
-        var i = 8, stream = Data(), metadata = 0
+        var i = 8, stream = Data(), metadata = 0, palette = false
         while i+12 <= b.count {
             let n = be(b,i), tag = be(b,i+4)
             guard n <= b.count-i-12 else { throw bad }
+            if tag != 0x49444154 && tag != 0x49484452 && tag != 0x49454e44 {
+                metadata += n+12
+                guard metadata <= 4*mb else { throw tooLarge }
+            }
             switch tag {
             case 0x49444154:
+                guard color != 3 || palette else { throw bad }
                 stream.append(b.baseAddress!+i+8,count:n)
-            case 0x49484452,0x49454e44,0x504c5445: break
+            case 0x49484452,0x49454e44: break
+            case 0x504c5445:
+                guard !palette, stream.isEmpty, color != 0, color != 4,
+                      n > 0, n <= 768, n % 3 == 0, color != 3 || n/3 <= 1 << Int(b[24]) else { throw bad }
+                palette = true
             case 0x6163544c,0x6663544c,0x66644154,0x7a545874: throw bad // APNG, compressed text
             case 0x69434350: // iCCP. Container.check validates the full stream as well.
                 let end = i+8+n
@@ -354,8 +363,6 @@ extension AIGenImage {
                 guard let stop = b[i+8..<i+8+n].firstIndex(of:0), stop+2 < i+8+n, b[stop+1] == 0 else { throw bad }
             default:
                 guard b[i+4] & 32 != 0, reference || tag != 0x74524e53 else { throw bad }
-                metadata += n
-                guard metadata <= 4*mb else { throw tooLarge }
             }
             i += 12+n
         }
@@ -559,7 +566,7 @@ extension AIGenImage {
     // Unlike general photo import, responses may not contain concatenated files,
     // additional frames or bytes after EOI. Count only entropy for the expansion cap.
     private static func jpegHeader(_ b: Container.Bytes, reference: Bool) throws -> Header {
-        var i = 2, header: Header?, entropy = 0, scans = 0, decoder = JPEGScan()
+        var i = 2, header: Header?, entropy = 0, scans = 0, metadata = 0, decoder = JPEGScan()
         while i < b.count {
             guard b[i] == 255 else { throw bad }
             while i < b.count && b[i] == 255 { i += 1 }
@@ -574,6 +581,10 @@ extension AIGenImage {
             guard i+2 <= b.count else { throw bad }
             let n = Int(b[i])*256+Int(b[i+1])
             guard n >= 2, n <= b.count-i else { throw bad }
+            if (0xe0...0xef).contains(tag) || tag == 0xfe {
+                metadata += n+2
+                guard metadata <= 4*mb else { throw tooLarge }
+            }
             switch tag {
             case 0xc0,0xc1,0xc2:
                 guard header == nil, n >= 11, b[i+2] == 8, n == 8+3*Int(b[i+7]),
@@ -641,20 +652,61 @@ extension AIGenImage {
         return bytes
     }
 
-    static func reference(_ url: URL) throws -> AIGenPNG {
+    // All input is already in memory. Never ask ImageIO to generate a thumbnail
+    // from the untrusted container or let it copy properties to the output.
+    private static func redrawn(_ bytes: Data, edge: Int, limit: Int) throws -> AIGenPNG {
         pixelWork.lock()
         defer { pixelWork.unlock() }
-        do {
-            let bytes = try localBytes(url)
-            let size = try header(bytes,mime:nil,reference:true)
+        let size = try header(bytes,mime:nil,reference:true)
+        if edge == 0 { try checkCanvas(size.w,size.h) }
+        let (pixels,w,h) = try autoreleasepool { () -> (Data,Int,Int) in
             let original = try MainImage(bytes)
-            guard ["jpeg","png"].contains(original.kind),
-                  original.width*original.height == size.w*size.h else { throw bad }
-            let image = try clean(original.decoded())
-            let (w,h) = scaled(image.width,image.height,min(1024,max(image.width,image.height)))
-            return try png(raster(image,w,h),w,h,limit:5*mb)
-        } catch {
-            throw AIError("REFERENCE_INVALID","请选择安全、完整的本机单张 JPEG 或 PNG，最长边不超过 8192，至多 2400 万像素和 32 MiB。")
+            let swap = original.orientation.rawValue >= 5
+            guard original.kind == (bytes.starts(with:signature) ? "png" : "jpeg"),
+                  !original.gainMap, original.width == (swap ? size.h : size.w),
+                  original.height == (swap ? size.w : size.h),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(original.source,0,nil) as? [CFString:Any],
+                  (properties[kCGImagePropertyOrientation] as? UInt32 ?? 1) == original.orientation.rawValue
+            else { throw bad }
+            let image = try original.decoded()
+            return (try raster(image,image.width,image.height),image.width,image.height)
+        }
+        guard edge > 0, max(w,h) > edge else { return try png(pixels,w,h,limit:limit) }
+        let (tw,th) = scaled(w,h,edge)
+        return try png(raster(bitmap(pixels,w,h),tw,th),tw,th,limit:limit)
+    }
+
+    private static let invalidReference = AIError("REFERENCE_INVALID","请选择安全、完整的本机单张 JPEG 或 PNG，最长边不超过 8192，至多 2400 万像素和 32 MiB。")
+
+    static func reference(_ url: URL) throws -> AIGenPNG {
+        do { return try reference(bytes:localBytes(url)) }
+        catch { throw invalidReference }
+    }
+
+    static func reference(bytes: Data) throws -> AIGenPNG {
+        do { return try redrawn(bytes,edge:1024,limit:5*mb) }
+        catch { throw invalidReference }
+    }
+
+    static func materialPNG(bytes: Data, edge: Int) throws -> AIGenPNG {
+        guard edge == 0 || edge == 192 else { throw AIError.invalid }
+        do { return try redrawn(bytes,edge:edge,limit:edge == 0 ? 96*mb : 256*1024) }
+        catch let e as AIError where e.code == tooLarge.code {
+            throw AIError("LIMIT","素材超过大小或尺寸限制，背景最多 1600 万像素，请先缩小副本。")
+        } catch { throw AIError("INVALID","素材必须是完整的单张 JPEG 或 PNG。") }
+    }
+
+    // A cleaned background may exceed the 32 MiB limit for source files.
+    // Decode only our canonical RGBA stream here, never an unchecked original.
+    static func materialThumbnail(_ clean: AIGenPNG) throws -> AIGenPNG {
+        pixelWork.lock()
+        defer { pixelWork.unlock() }
+        try checkPNG(clean.data,width:clean.width,height:clean.height)
+        if max(clean.width,clean.height) <= 192 { return clean }
+        return try autoreleasepool {
+            let image = try readImage(clean.data,width:clean.width,height:clean.height)
+            let (w,h) = scaled(clean.width,clean.height,192)
+            return try png(raster(image,w,h),w,h,limit:256*1024)
         }
     }
 }

@@ -3,6 +3,11 @@ import WebKit
 import UniformTypeIdentifiers
 
 enum Operation: String {
+    case colorPreview, checkColorState, materialLook, materialBackground, materialFinish
+    case materialReference, materialDiscardReference, materialAdd, materialRefresh, materialCancel
+    case materialList, materialThumbnail, materialUpdate, materialRelocate, materialRelocateRoot, materialRemove
+    var isStudio:Bool { self == .colorPreview || self == .checkColorState || rawValue.hasPrefix("material") }
+    var changesProject:Bool { [.openProject,.newProject,.saveProjectAs,.portableProject].contains(self) }
     case aiPreviewMask
     case aiGetConfig, aiSaveProfile, aiDeleteProfile, aiSaveSecret, aiClearSecret, aiSetRouting, aiSetOffline
     case aiGrantCloudConsent, aiTestConnection, aiDetectCLI, aiLocateCLI, aiPlanCommand, aiCancelRequest, aiGetUsage
@@ -24,6 +29,17 @@ enum Operation: String {
         case .loadLooks, .saveLooks, .loadMeta, .saveMeta, .preview, .exportOne, .makeCube,
              .analyzePortrait, .previewInpaint, .loadStyles, .saveStyles:
             return nil
+        case .materialAdd, .materialRelocateRoot, .materialRelocate:
+            let panel = NSOpenPanel()
+            let folder = self != .materialRelocate
+            panel.title = folder ? "选择本机素材文件夹" : "重新定位本机素材"
+            panel.message = "仅读取选定素材。索引保存在影简的独立数据目录。"
+            panel.canChooseDirectories = folder
+            panel.canChooseFiles = !folder
+            panel.canCreateDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.resolvesAliases = false
+            return panel
         case .exportLook:
             let panel = NSSavePanel()
             panel.title = "导出配方"
@@ -59,6 +75,7 @@ enum Operation: String {
             let panel = NSOpenPanel()
             panel.title = self == .importBackground ? "选择背景图片" : (self == .open ? "打开照片" : "选择参考图")
             panel.allowedContentTypes = self == .open ? Photos.mainTypes : [.jpeg,.png]
+            if self == .importBackground { panel.resolvesAliases = false }
             panel.allowsMultipleSelection = self == .open
             return panel
         case .importLook:
@@ -84,6 +101,13 @@ final class Service {
     let meta: MetaStore
     let projects: ProjectStore
     private let home: URL
+    private let materials: MaterialStore
+    fileprivate let photoQueue = DispatchQueue(label:"local.yingjian.photos",qos:.userInitiated)
+    fileprivate let references = ReferenceSlot()
+    private var background: BackgroundReceipt? {
+        didSet { if background == nil { backgroundTimer?.cancel(); backgroundTimer = nil } }
+    }
+    private var backgroundTimer:DispatchSourceTimer?
     private let stylesStateLock = NSLock()
     private var stylesRevision: StyleProfiles.Revision?
     // ExportJobs prunes receipts on init. Validate the root before even listing exports.
@@ -95,6 +119,7 @@ final class Service {
     init(directory: URL, support: URL? = nil, transport: TetherTransport? = nil, aiCLI: AICLIRunner? = nil) {
         let root = support.map { Looks.libraryDirectory(in: $0) } ?? directory
         home = root
+        materials = MaterialStore(directory:root)
         ai = AITransport(directory:root,cli:aiCLI)
         looks = Looks(directory: home)
         styles = StyleProfiles(directory: home)
@@ -107,7 +132,11 @@ final class Service {
     }
 
     // URLs come only from AppKit. No web-supplied path is used as a file location.
-    func perform(_ op: Operation, data: Object, urls: [URL]) throws -> Object {
+    func perform(_ op: Operation, data: Object, urls: [URL], selection:UUID? = nil) throws -> Object {
+        if op.isStudio {
+            do { return try studio(op,data,urls,selection) }
+            catch { return Studio.failure(error) }
+        }
         if op.isAI {
             do {
                 if op == .aiPreviewMask { return try previewMask(data) }
@@ -117,11 +146,20 @@ final class Service {
         }
         // Cleanup must work even after the data root becomes unavailable.
         if op == .tetherDisconnect { return try tether.perform(op, data:data, urls:urls) }
-        if [.openProject,.newProject,.saveProjectAs,.portableProject].contains(op) { ai.cancelAll(); try tether.stop() }
+        if op.changesProject {
+            references.clear()
+            rollbackBackground()
+            ai.cancelAll()
+            try tether.stop()
+        }
+        if background != nil, [.saveProject,.relink,.relinkBackground].contains(op) {
+            throw Failure("请先完成或取消本次换底。")
+        }
         try Stage4Data.validate(home, create: true)
         for url in urls {
             try Stage4Data.excludeLegacy(url)
-            try Stage4Data.excludeLegacy(url.resolvingSymlinksInPath())
+            if op == .importBackground { try materials.checkExternalBackground(url) }
+            else { try Stage4Data.excludeLegacy(url.resolvingSymlinksInPath()) }
         }
         let invalid = Failure("请求参数不完整或格式有误。")
         switch op {
@@ -220,7 +258,9 @@ final class Service {
             return try exports.exportOne(data, photos:photos)
         case .importCube:
             guard let url = urls.first else { throw invalid }
-            return ["text": try cubes.importText(url)]
+            let text = try cubes.importText(url)
+            _ = try ColorRecipe.cube(Data(text.utf8))
+            return ["text":text]
         case .makeCube:
             let size = (data["size"] as? NSNumber)?.intValue ?? 33
             guard (2...65).contains(size) else { throw invalid }
@@ -248,8 +288,11 @@ final class Service {
     var hasPhotos: Bool { imported || browsing }
     private(set) var pending = 0
     var onIdle: (() -> Void)?
-    private var reference:ImageReference?
-    private var referenceRevision = UUID()
+    private var colorPending: (() -> Void)?
+    private var colorRunning = false
+    private var colorRevision = UUID()
+    private var studioEpoch = UUID()
+    private let scanControl = DispatchQueue(label:"local.yingjian.scan-control",qos:.userInitiated)
     private var preview:ImagePreview?
     private var maskWork:DispatchWorkItem?
     private var sendingAlert:NSAlert?
@@ -257,7 +300,7 @@ final class Service {
     private let service: Service
     private let modelQueue = DispatchQueue(label:"local.yingjian.model", qos:.userInitiated)
     private let configQueue = DispatchQueue(label:"local.yingjian.config", qos:.userInitiated)
-    private let queue = DispatchQueue(label: "local.yingjian.photos", qos: .userInitiated)
+    private var queue:DispatchQueue { service.photoQueue }
 
     init(index: URL, directory: URL, support: URL? = nil) {
         self.index = index.absoluteURL
@@ -268,6 +311,7 @@ final class Service {
     /// Resolves true only when window.yjFlush() explicitly resolves to boolean true.
     func flushPage(_ view: WKWebView, done: @escaping (Bool) -> Void) {
         invalidateImages()
+        invalidateStudio()
         view.callAsyncJavaScript(
             "return typeof window.yjFlush === 'function' ? (await window.yjFlush()) === true : true;",
             arguments: [:], in: nil, in: .page
@@ -330,12 +374,17 @@ final class Service {
         guard let key = request["op"] as? String, let op = Operation(rawValue: key),
               let data = request["data"] as? Object else { reply(nil, "请求无效。"); return }
 
+        if op.isStudio {
+            guard Set(request.keys) == ["id","op","data"] else { reply(Studio.failure(AIError.invalid),nil); return }
+            handleStudio(op,data:data,window:view.window) { reply($0,nil) }
+            return
+        }
         if op.isAI {
             guard Set(request.keys) == ["id","op","data"] else { reply(AIError.payload(AIError.invalid),nil); return }
             handleAI(op,data:data,window:view.window) { reply($0,nil) }
             return
         }
-        if [.openProject,.newProject,.saveProjectAs,.portableProject].contains(op) { invalidateImages() }
+        if op.changesProject { invalidateImages(); invalidateStudio() }
         func start(_ urls: [URL]) {
             pending += 1
             let requested = ProcessInfo.processInfo.systemUptime
@@ -422,7 +471,7 @@ extension Bridge {
             case .aiClearImageReference:
                 guard data.count == 1, let raw = data["referenceId"] as? String,
                       let id = UUID(uuidString:raw) else { throw AIError.invalid }
-                if reference?.id == id { clearReference() }
+                service.references.clear(id:id)
                 finish(["ok":true])
             case .aiTestImage,.aiGenerateImage:
                 try startImage(op,data:data,window:window,finish:finish)
@@ -557,6 +606,7 @@ private struct ImageReference {
     let id = UUID()
     let origin:ImageOrigin
     let png:AIGenPNG
+    var material:MaterialSelection? = nil
 }
 private struct ImagePreview {
     let id = UUID()
@@ -675,9 +725,11 @@ private extension Service {
                   let pro, let flag = try? EditInput.flag(data["confirm8bit"]) else { throw AIError.invalid }
             let old = try photoQueue.sync { try origin(binding) }
             var ref:AIGenPNG?
+            let material = reference?.material
             if let raw = spec.referenceId {
                 guard let reference, reference.id == UUID(uuidString:raw), reference.origin == old
                 else { throw Self.referenceInvalid }
+                if let material { try photoQueue.sync { _ = try material.resolve(materials) } }
                 ref = reference.png
             }
             let base = try photoQueue.sync { () throws -> CGImage in
@@ -698,7 +750,13 @@ private extension Service {
             bound = old
             ticket.verifySource = { [weak self] in
                 guard let self else { throw AIError.stale }
-                try photoQueue.sync { try self.verify(old,pro:pro) }
+                try photoQueue.sync {
+                    try self.verify(old,pro:pro)
+                    if let material {
+                        try self.projects.checkColorAccess()
+                        _ = try material.resolve(self.materials)
+                    }
+                }
             }
         }
         let (result,info) = try ai.executeImage(op.rawValue,data:transportData,ticket:ticket,frame:frame,
@@ -775,8 +833,7 @@ private extension Bridge {
     }
 
     func clearReference() {
-        reference = nil
-        referenceRevision = UUID()
+        service.references.clear()
     }
     func discardImages() {
         maskWork?.cancel()
@@ -797,8 +854,7 @@ private extension Bridge {
         let binding = try ImageBinding(data)
         guard let window, window.attachedSheet == nil else { throw AIError.cancelled }
         guard !service.ai.imageBusy else { throw AIError("CONFLICT","请先取消当前生成任务。") }
-        clearReference()
-        let revision = referenceRevision
+        let revision = service.references.begin(binding)
         let panel = NSOpenPanel()
         panel.title = "选择一张本机参考图"
         panel.message = "整幅参考图将作为可见内容，选择后暂存去除元数据的副本。"
@@ -812,21 +868,19 @@ private extension Bridge {
             guard response == .OK, panel.urls.count == 1, let url = panel.url else {
                 finish(AIError.payload(AIError.cancelled)); return
             }
-            guard revision == referenceRevision else { finish(AIError.payload(AIError.stale)); return }
+            guard service.references.current(revision) else { finish(AIError.payload(AIError.stale)); return }
             modelQueue.async(execute:DispatchWorkItem { [service,queue] in
                 let result = Result { () throws -> (ImageReference,String) in
-                    let origin = try queue.sync { try service.origin(binding) }
+                    let origin = try queue.sync { try service.studioOrigin(binding) }
                     let selected = try Service.loadReference(url,origin:origin)
-                    guard try queue.sync(execute:{ try service.origin(binding) }) == origin else { throw AIError.stale }
+                    guard try queue.sync(execute:{ try service.studioOrigin(binding) }) == origin else { throw AIError.stale }
                     return selected
                 }
                 DispatchQueue.main.async {
                     do {
                         let (ref,thumb) = try result.get()
-                        guard revision == self.referenceRevision, ref.origin.epoch == service.ai.epoch else {
-                            throw AIError.stale
-                        }
-                        self.reference = ref
+                        guard self.service === service, ref.origin.epoch == service.ai.epoch,
+                              service.references.publish(ref,revision) else { throw AIError.stale }
                         finish(["ok":true,"referenceId":ref.id.uuidString,"width":ref.png.width,
                                 "height":ref.png.height,"bytes":ref.png.data.count,"thumb":thumb])
                     } catch { finish(AIError.payload(error)) }
@@ -836,9 +890,9 @@ private extension Bridge {
     }
 
     func startImage(_ op:Operation,data:Object,window:NSWindow?,finish:@escaping(Object)->Void) throws {
+        // Even failed reservation consumes the submitted selection. No preview retains it.
+        let ref = op == .aiGenerateImage ? service.references.take() : nil
         let ticket = try service.ai.reserveImage(data)
-        let ref = op == .aiTestImage ? nil : reference
-        if op == .aiGenerateImage { clearReference() }
         modelQueue.async(execute:DispatchWorkItem { [service,queue] in
             let result = Result {
                 try service.imageWork(op,data:data,ticket:ticket,reference:ref,photoQueue:queue) { list in
@@ -887,14 +941,17 @@ private extension Bridge {
         let roles = ["synthetic":"合成测试图","photo":"当前画布","alphaMask":"透明编辑蒙版",
                      "guideMask":"黑白引导蒙版","reference":"整幅参考图"]
         guard let window, window.attachedSheet == nil, (try? service.ai.checkImage(ticket)) != nil,
-              let target = list["target"] as? String, let url = URLComponents(string:target), url.scheme == "https",
+              let target = list["target"] as? String, let url = URLComponents(string:target), let host = url.host,
+              url.scheme == "https" || (url.scheme == "http" && Studio.loopback(host)),
               let name = list["name"] as? String, let model = list["model"] as? String,
               let raw = list["task"] as? String, let task = tasks[raw], let text = list["text"] as? String,
               let images = list["images"] as? [Object], let limit = list["maxBodyBytes"] as? Int
         else { decision.resolve(false); return }
+        let local = Studio.loopback(host)
+        let port = url.port ?? (url.scheme == "https" ? 443 : 80)
         var root = url
         root.path = String(root.path.split(separator:"/",omittingEmptySubsequences:false).dropLast(2).joined(separator:"/"))
-        var lines = ["档案 \(name)  ·  模型 \(model)","服务根 \(root.string ?? "")  ·  端口 \(url.port ?? 443)",
+        var lines = ["档案 \(name)  ·  模型 \(model)","服务根 \(root.string ?? "")  ·  端口 \(port)",
                      "请求目标 \(target)","任务 \(task)","画面要求 \(text.isEmpty ? "无" : text)（另含固定任务提示）"]
         for item in images {
             guard let key = item["role"] as? String, let role = roles[key], let w = item["width"] as? Int,
@@ -905,7 +962,7 @@ private extension Bridge {
         if images.count == 2 { lines.append("不含参考图") }
         lines.append("请求总上限 \(limit) 字节")
         let alert = NSAlert()
-        alert.messageText = "仅本次向云端发送图像？"
+        alert.messageText = local ? "仅本次向本机服务发送图像？" : "仅本次向云端发送图像？"
         alert.informativeText = "已移除 GPS 定位、EXIF、XMP、IPTC、相机时间、文件名与路径。画面本身仍可能识别人或地点。可能产生真实费用，发出后无法撤回，取消或超时仍可能计费。"
         let scroll = ImageConsentDetails(frame:NSRect(x:0,y:0,width:460,height:218))
         scroll.hasVerticalScroller = true
@@ -953,5 +1010,348 @@ private extension Bridge {
                 service.photos.rollbackGeneration(asset)
             }
         })
+    }
+}
+
+// The studio shares the photo queue, not AI configuration or upload authorization.
+private enum Studio {
+    static let busy = AIError("BUSY","请先完成或取消当前操作。")
+    static let missing = AIError("MISSING","原照片或依赖素材不可用，请重新定位。")
+    static let precision = AIError("PRECISION","高位深原片仅支持基础调色，不能使用专业调色、色表或素材换底。")
+    static let limit = AIError("LIMIT","请求或结果过大，请精简后再试。")
+    static func failure(_ error:Error) -> Object {
+        let e = error as? AIError ?? .invalid
+        switch e.code {
+        case "INVALID","UNSAFE","LIMIT","MISSING","CHANGED","STALE","PRECISION","READ_ONLY","BUSY","STORAGE","RENDER":
+            return AIError.payload(e)
+        case "CANCELLED": return ["cancelled":true]
+        case "TOO_LARGE": return AIError.payload(limit)
+        default: return AIError.payload(AIError.invalid)
+        }
+    }
+    static func budget(_ object:Object) throws {
+        guard JSONSerialization.isValidJSONObject(object) else { throw AIError.invalid }
+        guard try JSONSerialization.data(withJSONObject:object,options:.withoutEscapingSlashes).count <= 96*1024*1024
+        else { throw limit }
+    }
+    static func loopback(_ host:String) -> Bool { ["127.0.0.1","localhost","[::1]"].contains(host) }
+    static let binding:Set<String> = ["photoId","baseIdx","projectEpoch"]
+    static func uuid(_ raw:Any?) throws -> String {
+        guard let s = raw as? String, s.utf8.count == 36, UUID(uuidString:s) != nil else { throw AIError.invalid }
+        return s
+    }
+}
+
+private struct MaterialSelection {
+    let id,version,kind:String
+    init(_ d:Object, kinds:Set<String>, bound:Bool) throws {
+        let keys:Set<String> = ["id","version","kind"]
+        guard Set(d.keys) == (bound ? keys.union(Studio.binding) : keys),
+              let kind = d["kind"] as? String, kinds.contains(kind) else { throw AIError.invalid }
+        self.kind = kind
+        id = try Studio.uuid(d["id"])
+        version = try Studio.uuid(d["version"])
+    }
+    func resolve(_ store:MaterialStore) throws -> Data {
+        try store.resolve(id:id,version:version,kind:kind)
+    }
+}
+
+// UI cancellation must invalidate pending decoding immediately, without waiting on the photo queue.
+private final class ReferenceSlot {
+    private let lock = NSLock()
+    private var revision = UUID()
+    private var binding:ImageBinding?
+    private var value:ImageReference?
+    func begin(_ next:ImageBinding) -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        revision = UUID()
+        binding = next
+        value = nil
+        return revision
+    }
+    func current(_ token:UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return revision == token
+    }
+    func publish(_ ref:ImageReference,_ token:UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard revision == token, binding == ref.origin.binding, value == nil else { return false }
+        value = ref
+        return true
+    }
+    func clear(id:UUID? = nil, matching:ImageBinding? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        if let id, value?.id != id { return }
+        if let matching, binding != matching { return }
+        reset()
+    }
+    func take() -> ImageReference? {
+        lock.lock(); defer { reset(); lock.unlock() }
+        return value
+    }
+    private func reset() {
+        revision = UUID()
+        value = nil
+        binding = nil
+    }
+}
+
+private struct BackgroundReceipt {
+    let id = UUID()
+    let expires = DispatchTime.now() + .seconds(120)
+    let origin:ImageOrigin
+    let selection:MaterialSelection
+    let asset:Object
+}
+
+private extension Service {
+    func studioOrigin(_ binding:ImageBinding, pro:Object = [:], watermark:Any? = nil) throws -> ImageOrigin {
+        do { try projects.checkColorAccess() }
+        catch let e as AIError { throw e }
+        catch { throw AIError("READ_ONLY","当前工程不可编辑，请检查工程后再试。") }
+        do {
+            let old = try origin(binding)
+            try photos.validateReuse(id:binding.photo,pro:pro,watermark:watermark)
+            return old
+        } catch { throw Studio.missing }
+    }
+
+    // Only the owning receipt can release the full, unmodified registration returned by Photos.
+    func rollbackBackground(_ id:UUID? = nil) {
+        guard let draft = background, id == nil || id == draft.id else { return }
+        photos.rollbackMaterialBackground(draft.asset)
+        background = nil
+    }
+
+    func stageBackground(_ d:Object) throws -> Object {
+        guard background == nil else { throw Studio.busy }
+        let sel = try MaterialSelection(d,kinds:["background"],bound:true)
+        let binding = try ImageBinding(d)
+        let old = try studioOrigin(binding)
+        guard try !photos.needs8BitConfirmation(binding.photo) else { throw Studio.precision }
+        let png = try AIGenImage.materialPNG(bytes:sel.resolve(materials),edge:0)
+        guard try studioOrigin(binding) == old else { throw AIError.stale }
+        let asset:Object
+        do { asset = try photos.registerMaterialBackground(png,directory:home.appendingPathComponent("material-backgrounds",isDirectory:true)) }
+        catch let e as AIError { throw e }
+        catch { throw AIError("STORAGE","无法保存清洗后的背景副本。") }
+        let draft = BackgroundReceipt(origin:old,selection:sel,asset:asset)
+        background = draft
+        do {
+            guard try studioOrigin(binding) == old else { throw AIError.stale }
+            let id = draft.id
+            // asyncAfter allows system coalescing of long delays. Keep this single deadline strict.
+            let timer = DispatchSource.makeTimerSource(flags:.strict,queue:photoQueue)
+            timer.schedule(deadline:draft.expires,leeway:.nanoseconds(0))
+            timer.setEventHandler { [weak self] in self?.rollbackBackground(id) }
+            backgroundTimer = timer
+            timer.activate()
+            return ["ok":true,"asset":asset,"receipt":id.uuidString]
+        } catch { rollbackBackground(draft.id); throw error }
+    }
+
+    func finishBackground(_ d:Object) throws -> Object {
+        guard Set(d.keys) == Studio.binding.union(["accept","receipt"]) else { throw AIError.invalid }
+        let binding = try ImageBinding(d)
+        let accept = try EditInput.flag(d["accept"])
+        let id = try Studio.uuid(d["receipt"])
+        guard let draft = background, draft.id == UUID(uuidString:id), draft.origin.binding == binding
+        else { throw AIError.stale }
+        defer { rollbackBackground(draft.id) }
+        guard accept else { return ["ok":true] }
+        guard draft.expires > .now(), try studioOrigin(binding) == draft.origin else { throw AIError.stale }
+        _ = try draft.selection.resolve(materials)
+        guard let key = draft.asset["id"] as? String, let source = photos.backgroundSource(key),
+              source.sha256 == draft.asset["sha256"] as? String,
+              let bytes = try? ProjectDisk.read(source.url,limit:96*1024*1024),
+              ProjectDisk.digest(bytes) == source.sha256 else { throw Studio.missing }
+        guard try studioOrigin(binding) == draft.origin, draft.expires > .now() else { throw AIError.stale }
+        photos.setBackgroundSource(source,id:key)
+        background = nil
+        return ["ok":true]
+    }
+
+    func installReference(_ d:Object,_ selection:UUID?) throws -> Object {
+        let sel = try MaterialSelection(d,kinds:["reference"],bound:true)
+        let binding = try ImageBinding(d)
+        guard !ai.imageBusy else { throw Studio.busy }
+        let token = selection ?? references.begin(binding)
+        guard references.current(token) else { throw AIError.stale }
+        let old = try studioOrigin(binding)
+        let bytes = try sel.resolve(materials)
+        let png = try AIGenImage.reference(bytes:bytes)
+        let thumb = try AIGenImage.materialPNG(bytes:bytes,edge:192)
+        guard thumb.data.count <= 256*1024 else { throw Studio.limit }
+        let ref = ImageReference(origin:old,png:png,material:sel)
+        guard try studioOrigin(binding) == old, !ai.imageBusy, references.publish(ref,token)
+        else { throw AIError.stale }
+        return ["ok":true,"referenceId":ref.id.uuidString,"width":png.width,"height":png.height,
+                "bytes":png.data.count,"thumb":"data:image/png;base64," + thumb.data.base64EncodedString()]
+    }
+
+    func colorCandidate(_ d:Object) throws -> Object {
+        guard Set(d.keys) == Studio.binding.union(["revision","v","pro","layer","look","mix","format","bg","watermark"]),
+              let v = d["v"] as? [NSNumber], v.count == 10, v.allSatisfy(validNumber),
+              let pro = d["pro"] as? Object, d["layer"] is NSNull || d["layer"] is Object,
+              let look = d["look"] as? Object, let format = d["format"] as? String, ["png","jpeg"].contains(format),
+              d["watermark"] is NSNull || d["watermark"] is Object else { throw AIError.invalid }
+        let b = try ImageBinding(d)
+        let revision = Int(try number(d["revision"],0...2147483647,"版本"))
+        let mix = Int(try number(d["mix"],0...100,"强度"))
+        let bg = try Pro.parseHexColor(d["bg"])
+        let wm = d["watermark"] as? Object
+        let old = try studioOrigin(b,pro:pro,watermark:wm)
+        let needsPro = try ColorRecipe.requiresPro(look)
+        if try photos.needs8BitConfirmation(b.photo), needsPro { throw Studio.precision }
+        let layer = d["layer"] as? Object
+        // compose validates the active layer against v and pro before deriving the base.
+        var candidate = try ColorRecipe.compose(v:v.map(\.intValue),pro:pro,layer:layer,look:look,mix:mix)
+        guard let values = candidate["v"] as? [Int], let edits = candidate["pro"] as? Object else { throw AIError.invalid }
+        let rendered:Object
+        do { rendered = try photos.colorPreview(id:b.photo,v:values,pro:edits,format:format,bg:bg,watermark:wm) }
+        catch let e as AIError { throw e }
+        catch { throw AIError("RENDER","调色预览失败，请核对照片、填底和水印。") }
+        guard try studioOrigin(b,pro:edits,watermark:wm) == old else { throw AIError.stale }
+        candidate.merge(rendered) { _,new in new }
+        candidate["photoId"] = b.photo
+        candidate["baseIdx"] = b.index
+        candidate["projectEpoch"] = b.epoch
+        candidate["revision"] = revision
+        candidate["ok"] = true
+        return candidate
+    }
+
+    func studio(_ op:Operation,_ d:Object,_ urls:[URL],_ selection:UUID?) throws -> Object {
+        let panel = [.materialAdd,.materialRelocate,.materialRelocateRoot].contains(op)
+        guard urls.count == (panel ? 1 : 0) else { throw AIError.invalid }
+        // These controls must not wait for disk I/O or for the operation they cancel.
+        if op == .materialDiscardReference {
+            guard Set(d.keys) == Studio.binding else { throw AIError.invalid }
+            references.clear(matching:try ImageBinding(d))
+            return ["ok":true]
+        }
+        if op == .materialCancel {
+            guard Set(d.keys) == ["scanId"] else { throw AIError.invalid }
+            _ = try Studio.uuid(d["scanId"])
+            return try materials.perform(op.rawValue,data:d,urls:[])
+        }
+        if let draft = background, draft.expires <= .now() { rollbackBackground(draft.id) }
+        try Studio.budget(d)
+        if op == .materialFinish { return try finishBackground(d) }
+        do { try Stage4Data.validate(home,create:true) }
+        catch { throw AIError("STORAGE","无法使用独立数据目录。") }
+        let result:Object
+        switch op {
+        case .colorPreview: result = try colorCandidate(d)
+        case .checkColorState:
+            guard Set(d.keys) == ["state"], d["state"] is Object else { throw AIError.invalid }
+            result = try projects.perform(op.rawValue,data:d,urls:[])
+        case .materialLook:
+            let sel = try MaterialSelection(d,kinds:["recipe","cube"],bound:false)
+            let bytes = try sel.resolve(materials)
+            let look:Object
+            if sel.kind == "recipe" { look = try ColorRecipe.read(bytes) }
+            else {
+                look = ["format":"YJ-color-2","name":"素材色表","params":["lut":try ColorRecipe.cube(bytes)]]
+                try ColorRecipe.validate(look)
+            }
+            result = ["ok":true,"look":look]
+        case .materialReference: result = try installReference(d,selection)
+        case .materialBackground: result = try stageBackground(d)
+        default: result = try materials.perform(op.rawValue,data:d,urls:urls)
+        }
+        do { try Studio.budget(result) }
+        catch {
+            if op == .materialBackground { rollbackBackground() }
+            if let raw = result["referenceId"] as? String, let id = UUID(uuidString:raw) { references.clear(id:id) }
+            throw error
+        }
+        return result
+    }
+}
+
+private extension Bridge {
+    func invalidateStudio() {
+        studioEpoch = UUID()
+        colorRevision = UUID()
+        let abandoned = colorPending
+        colorPending = nil
+        abandoned?()
+        queue.async(execute:DispatchWorkItem { [service] in service.rollbackBackground() })
+    }
+
+    func handleStudio(_ op:Operation,data:Object,window:NSWindow?,reply:@escaping(Object)->Void) {
+        let epoch = studioEpoch
+        let photoEpoch = service.ai.epoch
+        pending += 1
+        func finish(_ value:Object) {
+            pending -= 1
+            reply(value)
+            if pending == 0 { onIdle?() }
+        }
+        let stale = Studio.failure(AIError.stale)
+        if op == .materialDiscardReference {
+            // A stale binding must not clear a newer selection on a different photo.
+            do { finish(try service.perform(op,data:data,urls:[])) }
+            catch { finish(Studio.failure(error)) }
+            return
+        }
+        let selection:UUID?
+        if op == .materialReference {
+            do {
+                _ = try MaterialSelection(data,kinds:["reference"],bound:true)
+                guard !service.ai.imageBusy else { throw Studio.busy }
+                selection = service.references.begin(try ImageBinding(data))
+            } catch { finish(Studio.failure(error)); return }
+        } else { selection = nil }
+
+        let color = op == .colorPreview
+        let token = UUID()
+        func start(_ urls:[URL]) {
+            guard studioEpoch == epoch, !color || colorRevision == token else { finish(stale); return }
+            if color { colorRunning = true }
+            let worker = op == .materialCancel ? scanControl : queue
+            let bound = color || op == .materialBackground || op == .materialReference || op == .materialFinish || op == .checkColorState
+            worker.async(execute:DispatchWorkItem { [service] in
+                let value:Object
+                do {
+                    if bound && service.ai.epoch != photoEpoch { throw AIError.stale }
+                    value = try service.perform(op,data:data,urls:urls,selection:selection)
+                } catch { value = Studio.failure(error) }
+                DispatchQueue.main.async {
+                    let current = self.service === service && (!bound || (self.studioEpoch == epoch && service.ai.epoch == photoEpoch))
+                        && (!color || self.colorRevision == token) && (selection.map(service.references.current) ?? true)
+                    if !current, let raw = value["receipt"] as? String, let id = UUID(uuidString:raw) {
+                        self.queue.async { service.rollbackBackground(id) }
+                    }
+                    if !current, let raw = value["referenceId"] as? String, let id = UUID(uuidString:raw) {
+                        service.references.clear(id:id)
+                    }
+                    finish(current ? value : stale)
+                    if color {
+                        self.colorRunning = false
+                        let next = self.colorPending
+                        self.colorPending = nil
+                        next?()
+                    }
+                }
+            })
+        }
+        if color {
+            colorRevision = token
+            if colorRunning {
+                let obsolete = colorPending
+                colorPending = { start([]) }
+                obsolete?()
+                return
+            }
+        }
+        guard let panel = op.panel() as? NSOpenPanel else { start([]); return }
+        guard let window, window.attachedSheet == nil else { finish(Studio.failure(Studio.busy)); return }
+        panel.beginSheetModal(for:window) { response in
+            guard response == .OK, panel.urls.count == 1 else { finish(["cancelled":true]); return }
+            start(panel.urls)
+        }
     }
 }

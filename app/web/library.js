@@ -3,7 +3,8 @@
 (() => {
   const YJ = window.YJ;
   const CTRL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
-  const clean = (s, max = 120) => String(s ?? '').replace(CTRL, '').replace(/\s+/g, ' ').trim().slice(0, max);
+  const prefix = (s, max) => [...String(s)].slice(0, max).join('');
+  const clean = (s, max = 120) => prefix(String(s ?? '').replace(CTRL, '').replace(/\s+/g, ' ').trim(), max);
   const cleanName = s => clean(s, 64).replace(/[\\/:*?"<>|]/g, '').trim();
   const baseName = p => String(p ?? '').split(/[\\/]/).pop();
 
@@ -17,13 +18,6 @@
       out[i] = Number.isFinite(x) ? Math.max(-100, Math.min(100, x)) : 0;
     });
     return out;
-  };
-
-  const toLookRecord = (name, v) => {
-    const cv = clampV(v);
-    const params = {};
-    IDS.forEach(i => { params[NAMES[i]] = cv[i]; });
-    return { format: 'YJ-color-1', name, params };
   };
 
   const summarize = v => {
@@ -58,13 +52,14 @@
   }
 
   function parseCube(text) {
-    if (typeof text !== 'string' || !text.trim() || text.includes('\0')) {
+    if (typeof text !== 'string' || !text.trim() || text.includes('\0') || new TextEncoder().encode(text).length > 16 * 1024 * 1024) {
       throw new Error('色表文件为空或包含非法字符。');
     }
     let size = null;
     let domainMin = null;
     let domainMax = null;
-    let title = '';
+    let hasTitle = false;
+    const numeric = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
     const values = [];
     const lines = text.split(/\r?\n/);
 
@@ -72,17 +67,18 @@
       const stripped = lines[idx].split('#')[0].trim();
       if (!stripped) continue;
       const tokens = stripped.split(/\s+/);
-      const head = tokens[0].toUpperCase();
+      const head = tokens[0];
 
       if (head === 'TITLE') {
-        title = clean(stripped.slice(5).replace(/^["']|["']$/g, ''), 60);
+        if (hasTitle || values.length || !/^TITLE\s+"[^"]*"\s*$/.test(stripped)) throw Error('色表标题格式无效。');
+        hasTitle = true;
         continue;
       }
       if (head === 'LUT_1D_SIZE') {
         throw new Error('暂不支持 1D .cube 色表，请选择 3D 色表。');
       }
       if (head === 'LUT_3D_SIZE') {
-        if (size !== null) throw new Error('色表重复声明了 LUT_3D_SIZE。');
+        if (size !== null || values.length) throw new Error('色表重复声明了 LUT_3D_SIZE。');
         if (tokens.length !== 2 || !/^\d+$/.test(tokens[1])) throw new Error('LUT_3D_SIZE 维度格式无效。');
         const n = Number(tokens[1]);
         if (!Number.isInteger(n) || n < 2 || n > 65) throw new Error('3D 色表维度仅支持 2 到 65。');
@@ -90,7 +86,7 @@
         continue;
       }
       if (head === 'DOMAIN_MIN' || head === 'DOMAIN_MAX') {
-        if (tokens.length !== 4) throw new Error(`${head} 须包含 3 个数值。`);
+        if (values.length || tokens.length !== 4 || !tokens.slice(1).every(x => numeric.test(x))) throw new Error(`${head} 须包含 3 个数值。`);
         const vec = tokens.slice(1).map(Number);
         if (!vec.every(Number.isFinite)) throw new Error(`${head} 包含非法数值。`);
         if (head === 'DOMAIN_MIN') {
@@ -102,7 +98,7 @@
         }
         continue;
       }
-      if (tokens.length !== 3) {
+      if (!size || values.length >= 3 * size ** 3 || tokens.length !== 3 || !tokens.every(x => numeric.test(x))) {
         throw new Error(`第 ${idx + 1} 行格式无效，每行须为 3 个 RGB 数值。`);
       }
       const r = Number(tokens[0]), g = Number(tokens[1]), b = Number(tokens[2]);
@@ -124,12 +120,12 @@
     const dMin = domainMin || [0, 0, 0];
     const dMax = domainMax || [1, 1, 1];
     for (let c = 0; c < 3; c++) {
-      if (!(dMin[c] < dMax[c])) throw new Error('色表 DOMAIN_MIN 必须严格小于 DOMAIN_MAX。');
+      if (!(dMin[c] < dMax[c]) || !Number.isFinite(dMax[c] - dMin[c])) throw new Error('色表 DOMAIN_MIN 必须严格小于 DOMAIN_MAX。');
     }
 
     const customDomain = dMin.some((v, c) => v !== 0) || dMax.some((v, c) => v !== 1);
     if (!customDomain) {
-      return { size, values, title };
+      return { size, values };
     }
     // Remap custom input domain onto [0, 1] cube so native 0..1 trilinear LUT matches accurately.
     const outSize = Math.min(65, Math.max(size, 41));
@@ -149,7 +145,7 @@
         }
       }
     }
-    return { size: outSize, values: remapped, title };
+    return { size: outSize, values: remapped };
   }
 
   let dialogEl = null;
@@ -177,10 +173,11 @@
 
   function allItems(ctx) {
     const builtins = builtinLooks();
-    const mine = (ctx.lib || []).map((item, idx) => ({
-      name: clean(item.name, 64) || '未命名配方', v: clampV(item.v), builtin: false, mineIndex: idx,
+    const mine = (ctx.lib || []).map((item, idx) => ({...item,builtin:false,mineIndex:idx}));
+    const pro = (window.YJPresets || []).map(({category,purpose,look}) => ({
+      ...YJ.color.unpack(look),category,purpose,builtin:true,mineIndex:-1,
     }));
-    return [...builtins, ...mine];
+    return [...pro,...builtins,...mine];
   }
 
   function isFav(ctx, name) {
@@ -205,6 +202,7 @@
     const q = state.query.trim().toLowerCase();
     let list;
     if (state.tab === 'builtin') list = items.filter(x => x.builtin);
+    else if (['人像','风景','夜景','胶片','黑白'].includes(state.tab)) list = items.filter(x => x.category === state.tab);
     else if (state.tab === 'mine') list = items.filter(x => !x.builtin);
     else if (state.tab === 'favorites') list = items.filter(x => isFav(ctx, x.name));
     else if (state.tab === 'recent') {
@@ -213,12 +211,12 @@
     } else {
       list = items;
     }
-    if (q) list = list.filter(x => x.name.toLowerCase().includes(q));
+    if (q) list = list.filter(x => [x.name,x.category,x.purpose].some(value => value?.toLowerCase().includes(q)));
     return list;
   }
 
   function existingNames(ctx, excludeMineIndex = -1) {
-    const set = new Set(builtinLooks().map(x => x.name));
+    const set = new Set(allItems({...ctx,lib:[]}).map(x => x.name));
     (ctx.lib || []).forEach((x, idx) => {
       if (idx !== excludeMineIndex) set.add(x.name);
     });
@@ -227,12 +225,17 @@
 
   async function persistLib(ctx, nextLib, onSuccess) {
     if (state.busy) return;
-    const prevLib = ctx.lib.map(x => ({ name: x.name, v: x.v.slice() }));
+    const prevLib = ctx.lib;
     state.busy = true;
     render();
     try {
-      const payload = nextLib.map(x => toLookRecord(x.name, x.v));
-      await YJ.call('saveLooks', { looks: payload });
+      const current = await YJ.load();
+      const sameValue = YJ.color.sameValue;
+      if (!sameValue || !sameValue(current.map(YJ.color.pack), prevLib.map(YJ.color.pack)))
+        throw Error('配方库已变化，请关闭后重新读取。');
+      const payload = nextLib.map(YJ.color.pack);
+      const saved = await YJ.call('saveLooks', {looks:payload});
+      if (saved?.ok === false) throw Error(saved.message || '配方库未保存。');
       ctx.lib = nextLib;
       ctx.setLib?.(nextLib);
       onSuccess?.();
@@ -250,14 +253,15 @@
     const current = (ctx.lib || [])[idx];
     if (!current) { state.editIdx = null; render(); return; }
     const oldName = current.name;
-    const nextName = cleanName(rawNewName);
+    let nextName;
+    try { nextName = YJ.color.cleanName(rawNewName); } catch (e) { ctx.toast?.(e.message); return; }
     if (!nextName) { ctx.toast?.('请输入有效的滤镜名称。'); return; }
     if (nextName === oldName) { state.editIdx = null; render(); return; }
     if (existingNames(ctx, idx).has(nextName)) {
       ctx.toast?.(`已存在同名滤镜「${nextName}」，请换一个名称。`);
       return;
     }
-    const nextLib = ctx.lib.map((item, i) => i === idx ? { name: nextName, v: item.v.slice() } : { name: item.name, v: item.v.slice() });
+    const nextLib = ctx.lib.map((item, i) => i === idx ? {...item,name:nextName} : item);
     await persistLib(ctx, nextLib, () => {
       if (ctx.meta) {
         if (Array.isArray(ctx.meta.favorites)) {
@@ -277,15 +281,16 @@
     const src = (ctx.lib || [])[idx];
     if (!src) return;
     const used = existingNames(ctx);
-    const stem = cleanName(src.name).slice(0, 56) || '配方';
-    let candidate = `${stem} 副本`;
+    const stem = cleanName(src.name) || '配方';
+    const duplicateName = suffix => `${prefix(stem, 64 - [...suffix].length)}${suffix}`;
+    let candidate = duplicateName(' 副本');
     let n = 2;
     while (used.has(candidate) && n < 100) {
-      candidate = `${stem.slice(0, 54)} 副本${n}`;
+      candidate = duplicateName(` 副本${n}`);
       n++;
     }
     if (used.has(candidate)) { ctx.toast?.('副本数量过多，请先清理重名配方。'); return; }
-    const nextLib = [{ name: candidate, v: src.v.slice() }, ...ctx.lib.map(x => ({ name: x.name, v: x.v.slice() }))];
+    const nextLib = [{...src,name:candidate}, ...ctx.lib];
     await persistLib(ctx, nextLib, () => {
       ctx.toast?.(`已复制为「${candidate}」`);
     });
@@ -295,7 +300,7 @@
     const target = (ctx.lib || [])[idx];
     if (!target) { state.deleteIdx = null; render(); return; }
     const targetName = target.name;
-    const nextLib = ctx.lib.filter((_, i) => i !== idx).map(x => ({ name: x.name, v: x.v.slice() }));
+    const nextLib = ctx.lib.filter((_, i) => i !== idx);
     await persistLib(ctx, nextLib, () => {
       if (ctx.meta && !nextLib.some(x => x.name === targetName)) {
         if (Array.isArray(ctx.meta.favorites)) ctx.meta.favorites = ctx.meta.favorites.filter(n => n !== targetName);
@@ -307,6 +312,7 @@
     });
   }
 
+  const dlgClose = () => { if (dialogEl?.open) dialogEl.close(); };
   async function doImportCube(ctx) {
     if (state.busy || !ctx.state) return;
     state.busy = true;
@@ -316,11 +322,8 @@
       if (res?.cancelled) { ctx.toast?.('已取消导入 .cube 色表'); return; }
       const parsed = parseCube(res?.text);
       const lut = { size: parsed.size, values: parsed.values };
-      ctx.applyLUT?.(lut);
-      if (ctx.state) {
-        ctx.state = { ...ctx.state, pro: { ...(ctx.state.pro || {}), lut } };
-      }
-      ctx.toast?.(`已导入并应用 ${parsed.size}³ 3D LUT${parsed.title ? `（${parsed.title}）` : ''}`);
+      dlgClose();
+      ctx.apply?.(YJ.color.unpack({format:'YJ-color-2',name:'导入色表',params:{lut}}));
     } catch (e) {
       ctx.toast?.('导入 .cube 失败，当前画面未改动：' + clean(e?.message || e, 160));
     } finally {
@@ -377,11 +380,11 @@
 
     const hasPhoto = !!ctx.state;
     const activeLut = ctx.state?.pro?.lut || null;
-    const items = filteredItems(ctx);
 
     const tabs = [
       ['all', '全部'],
       ['builtin', '内置'],
+      ...['人像','风景','夜景','胶片','黑白'].map(name => [name,name]),
       ['mine', `我的 (${(ctx.lib || []).length})`],
       ['favorites', `收藏 (${(ctx.meta?.favorites || []).length})`],
       ['recent', '最近使用'],
@@ -412,7 +415,7 @@
 
         if (!item.builtin && state.editIdx === item.mineIndex) {
           const inp = el('input', {
-            type: 'text', class: 'lib-rename-input', maxlength: '64', value: item.name,
+            type: 'text', class: 'lib-rename-input', value: item.name,
             'aria-label': '新滤镜名称',
             onkeydown: e => {
               if (e.key === 'Enter') { e.preventDefault(); doRename(ctx, item.mineIndex, inp.value); }
@@ -435,9 +438,9 @@
             el('div', { class: 'lib-card-info' }, [
               el('div', { class: 'lib-card-title' }, [
                 el('span', { class: 'lib-name', text: item.name }),
-                el('span', { class: `lib-tag${item.builtin ? ' builtin' : ''}`, text: item.builtin ? '内置' : '我的' }),
+                el('span', { class: `lib-tag${item.builtin ? ' builtin' : ''}`, text: item.category || (item.builtin ? '基础' : '我的') }),
               ]),
-              el('div', { class: 'lib-sum', text: summarize(item.v) }),
+              el('div', { class: 'lib-sum', text: item.purpose || (item.record ? Object.keys(item.record.params).map(k => labels[k]).join(' · ') : summarize(item.v)) }),
             ]),
             el('div', { class: 'lib-card-acts' }, [
               el('button', {
@@ -453,14 +456,15 @@
               el('button', {
                 type: 'button',
                 class: 'small main',
-                text: '套用',
+                text: '预览',
                 disabled: state.busy || !hasPhoto,
                 onclick: () => {
-                  ctx.apply?.({ name: item.name, v: item.v.slice() });
                   dlg.close();
+                  ctx.apply?.(item);
                 },
               }),
               ...(!item.builtin ? [
+                el('button', {type:'button',class:'small',text:'导出…',disabled:state.busy,onclick:()=>ctx.exportLook?.(item.mineIndex)}),
                 el('button', { type: 'button', class: 'small', text: '重命名', disabled: state.busy, onclick: () => { state.deleteIdx = null; state.editIdx = item.mineIndex; render(); } }),
                 el('button', { type: 'button', class: 'small', text: '复制', disabled: state.busy, onclick: () => doDuplicate(ctx, item.mineIndex) }),
                 el('button', { type: 'button', class: 'small ghost', text: '删除', disabled: state.busy, onclick: () => { state.editIdx = null; state.deleteIdx = item.mineIndex; render(); } }),
@@ -540,6 +544,11 @@
         )),
         searchInput,
       ]),
+      el('div', {class:'lib-bar'}, [
+        el('button',{type:'button',text:'本地素材中心…',disabled:state.busy,onclick:()=>{dlg.close();ctx.openAssets?.();}}),
+        el('button',{type:'button',text:'导入配方…',disabled:state.busy,onclick:()=>{dlg.close();ctx.importLook?.();}}),
+        el('button',{type:'button',text:'保存当前配方…',disabled:state.busy || !hasPhoto,onclick:()=>{dlg.close();ctx.saveLook?.();}}),
+      ]),
       listContainer,
       lutBox,
     ]);
@@ -555,5 +564,6 @@
     if (!dlg.open) dlg.showModal();
   }
 
-  window.Library = { open, parseCube };
+  const labels = {basic:'基础光色',tone:'专业光色',curves:'曲线',hsl:'HSL',detail:'细节质感',lut:'3D LUT'};
+  window.Library = {open,parseCube,labels};
 })();

@@ -421,6 +421,7 @@
     }
     main.append(checks);
     const bg=detail(at,s,'background','换底',true);
+    if (s.ctx.openMaterials) bg.append(btn('cut-bg-material','从素材中心选…',s.ctx.openMaterials));
     select(bg,'cut-background','背景',model.bgMode,[['transparent','透明背景'],['solid','纯色换底'],['image','本地图片换景']],
       value=>switchBackground(s,value));
     if (model.bgMode==='image') imagePanel(bg,s,model);
@@ -533,6 +534,7 @@
     const p=ctx.p;
     const s=active={ctx,alive:true,base:ctx.state?.pro||{},local:p?remember(p):null,
       backdropApplied:same?previous.backdropApplied:'none'};
+    if (ctx.initialCutout && s.local) s.local.tab='cutout';
     s.pro=s.base;s.render=()=>render(s);s.draw=()=>paint(s);
     if (p && !p.missing && !p.pending) {
       const observed=U().analysisOf(s);

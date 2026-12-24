@@ -4,6 +4,7 @@ import Foundation
 
 enum ProjectDisk {
     static let documentLimit = 32 * 1024 * 1024
+    static let payloadLimit = documentLimit * 3 / 4 - 1024
     static let originalLimit = 128 * 1024 * 1024
     static let appFormat = "YJ-local-project-1"
     static let projectFormat = "YJ-project-1"
@@ -23,7 +24,7 @@ enum ProjectDisk {
             throw Failure("工程内容不是有效的 JSON。")
         }
         let payload = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        guard payload.count <= documentLimit * 3 / 4 - 1024 else {
+        guard payload.count <= payloadLimit else {
             throw Failure("工程记录过大，请分成多个工程保存。")
         }
         return try JSONSerialization.data(withJSONObject: [
@@ -32,14 +33,22 @@ enum ProjectDisk {
     }
 
     static func decode(_ bytes: Data, format: String) throws -> Object {
-        guard let wrapper = try? JSONSerialization.jsonObject(with: bytes) as? Object,
-              Set(wrapper.keys) == ["format", "sha256", "payload"],
-              wrapper["format"] as? String == format,
-              let encoded = wrapper["payload"] as? String, let payload = Data(base64Encoded: encoded),
-              wrapper["sha256"] as? String == digest(payload),
-              let object = try? JSONSerialization.jsonObject(with: payload) as? Object
-        else { throw Failure("工程文件损坏或版本不支持，已保留原文件。") }
-        return object
+        let invalid = Failure("工程文件损坏或版本不支持，已保留原文件。")
+        do {
+            try ColorRecipe.checkJSON(bytes, limit: documentLimit)
+            guard let wrapper = try JSONSerialization.jsonObject(with: bytes) as? Object,
+                  Set(wrapper.keys) == ["format", "sha256", "payload"],
+                  wrapper["format"] as? String == format,
+                  let encoded = wrapper["payload"] as? String,
+                  encoded.utf8.count <= (payloadLimit + 2) / 3 * 4,
+                  let payload = Data(base64Encoded: encoded), payload.count <= payloadLimit,
+                  payload.base64EncodedString() == encoded,
+                  wrapper["sha256"] as? String == digest(payload)
+            else { throw invalid }
+            try ColorRecipe.checkJSON(payload, limit: payloadLimit)
+            guard let object = try JSONSerialization.jsonObject(with: payload) as? Object else { throw invalid }
+            return object
+        } catch { throw invalid }
     }
 
     static func exists(_ url: URL) throws -> Bool {

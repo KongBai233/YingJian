@@ -79,7 +79,7 @@
   const edited = p => !!Object.keys(st(p).pro||{}).length || IDS.some(i => st(p).v[i] !== 0);
   const checked = () => S.photos.filter(p => p.checked);
   const curBase = p => (st(p).layer ? st(p).layer.base : st(p).v).slice();
-  const normLayer = L => ({
+  const normLayer = L => L.groups ? clone(L) : ({
     title: clean(L.title, 40) || '滤镜',
     base: clampV(L.base), target: clampV(L.target),
     mix: Math.max(0, Math.min(100, Math.round(Number(L.mix)) || 0)),
@@ -120,7 +120,12 @@
     if (D.broken) { toast('工程恢复失败，当前为只读状态，请先从「工程」菜单打开或新建工程。'); return false; }
     const nextPro = ('pro' in next) ? (next.pro ?? {}) : (st(p).pro ?? {});
     const n = { pro: clone(nextPro), v: clampV(next.v), layer: next.layer ? normLayer(next.layer) : null };
-    if (n.layer) {
+    if (n.layer?.groups) {
+      const before = st(p);
+      if (!opts.colorVerified && sameValue(before.layer,n.layer) &&
+          (IDS.some(i => before.v[i] !== n.v[i]) ||
+           YJ.color.controlled.some(key => !sameValue(before.pro?.[key],n.pro[key])))) n.layer = null;
+    } else if (n.layer) {
       // 手动改过数值后，滤镜按当前结果固定，强度从新基准重新开始
       const b = clampV(YJ.blend(n.layer));
       if (IDS.some(i => b[i] !== n.v[i])) n.layer = null;
@@ -128,6 +133,7 @@
     S.live = null;
     if (same(n, st(p))) { if (!opts.quiet) refresh(); return false; }
      if (photo() === p) { window.AIUI?.leave(); window.AIGenUI?.leave?.(); }
+    if (photo() === p) discardColor(false);
     p.log = p.log.slice(0, p.idx + 1);
     p.log.push({ name: clean(name, 60), v: n.v, layer: n.layer, pro:n.pro });
     if (p.log.length > 300) p.log.splice(1, 1);
@@ -145,10 +151,11 @@
     if (D.broken) { toast('工程恢复失败，当前为只读状态，请先从「工程」菜单打开或新建工程。'); return; }
     const p = photo(); if (!p || j < 0 || j >= p.log.length || j === p.idx) return;
      window.AIUI?.leave(); window.AIGenUI?.leave?.();
+    discardColor(false);
     p.idx = j; S.live = null; syncSlots(p, st(p).pro); refresh();
   }
-  const undo = () => { const p = photo(); if (p) jump(p.idx - 1); };
-  const redo = () => { const p = photo(); if (p) jump(p.idx + 1); };
+  const undo = () => { if (colorTrial) { if (!colorTrial.applying) discardColor(); return; } const p = photo(); if (p) jump(p.idx - 1); };
+  const redo = () => { if (colorTrial) { if (!colorTrial.applying) discardColor(); return; } const p = photo(); if (p) jump(p.idx + 1); };
 
   /* ---------- 像素缓存 ---------- */
   const lru = [];
@@ -300,7 +307,7 @@
   }
   function renderHeader() {
     const p = photo();
-    $('undo').disabled = D.broken || !p || p.idx === 0;
+    $('undo').disabled = D.broken || !p || (p.idx === 0 && !colorTrial);
     $('redo').disabled = D.broken || !p || p.idx >= p.log.length - 1;
     $('undo').title = p && p.idx > 0 ? `撤销「${st(p).name}」（⌘Z）` : '撤销（⌘Z）';
     $('redo').title = p && p.idx < p.log.length - 1 ? `重做「${p.log[p.idx + 1].name}」（⇧⌘Z）` : '重做（⇧⌘Z）';
@@ -620,7 +627,8 @@
   const watermarkMissing = w => w?.kind==='image' && missingBackgrounds.has(w.assetId);
   function renderPanel(resetScroll) {
     ++styleMount;
-    clearTrial();
+    if (colorTrial && !colorCurrent(colorTrial)) discardColor(false);
+    if (!styleTrial?.color) clearTrial();
     if (S.mode !== 'style' || !photo() || photo().missing || photo().pending) window.StyleUI?.leave?.();
     const panel = $('panel');
     const a = document.activeElement;
@@ -703,7 +711,9 @@
         dirty, toast, geometry: GEOM, setBackdrop,
         backgrounds, missingBackgrounds, broken:()=>!!D.broken,
         importBackground:()=>pickBackground(null), relinkBackground:asset=>pickBackground(asset),
+        openMaterials:()=>openMaterials('background'), initialCutout: materialCutout === p,
       });
+      materialCutout = null;
       panel.scrollTop = top;
       paint();
       return;
@@ -775,6 +785,7 @@
         panel, stage: $('stage'), photoEl: $('photo'), p,
         state: clone({ ...st(p), pro: st(p).pro || {} }),
         baseIdx: mountedIdx, history, projectEpoch: mountedEpoch,
+        openMaterials:()=>openMaterials('reference',true),
         analyze: () => analyzePhoto(p),
         commit: (label, pro, v) => {
           if (photo() !== p || p.idx !== mountedIdx || st(p) !== history || projectGen !== mountedEpoch) return false;
@@ -797,6 +808,8 @@
       const el = panel.querySelector(`[data-f="${CSS.escape(key)}"]`);
       if (el && !el.disabled) el.focus({ preventScroll: true });
     }
+    updateColorBar();
+    watchPresetThumbnails(p);
     drawPanelCanvases();
   }
 
@@ -853,8 +866,10 @@
     const s = st(p);
     return html`<h2>一键快修</h2>
       <p class="lead">选一种风格，再按需要调强度或微调。</p>
+      <div id="colorTrialHost"></div>
       ${presetsHTML(p, s)}
-      ${s.layer ? layerHTML(s.layer) : ''}
+      <button type="button" class="wide" data-act="more-presets">更多专业预设 →</button>
+      <div class="committed-layer">${s.layer ? layerHTML(s.layer) : ''}</div>
       <h3>基础调整</h3>
       ${BASIC.map(i => sliderHTML(i, s.v))}
       <hr>
@@ -871,24 +886,49 @@
       ${GROUPS.map(([t, a]) => html`<h3>${t}</h3>${a.map(i => sliderHTML(i, s.v))}`)}`;
   }
 
+  function professionalHTML(p) {
+    const all = window.YJPresets || [];
+    const names = ['全部',...new Set(all.map(x=>x.category)),'收藏'];
+    const q = presetQuery.trim().toLowerCase();
+    const visible = all.filter(x => (presetCategory === '全部' || x.category === presetCategory ||
+      (presetCategory === '收藏' && D.meta.favorites.includes(x.look.name))) &&
+      (!q || [x.look.name,x.category,x.purpose].some(v=>v.toLowerCase().includes(q))));
+    return html`<h3>专业预设</h3>
+      <input type="search" id="presetSearch" data-f="presetSearch" maxlength="64" placeholder="搜索预设" aria-label="搜索预设" value="${presetQuery}">
+      <div class="chips">${names.map(name=>html`<button type="button" class="chip" aria-pressed="${presetCategory === name}" data-act="preset-category" data-category="${name}">${name}</button>`)}</div>
+      ${precisionColor(p) ? html`<p class="notice">高精度照片可使用基础风格。专业预设需 8 位照片。</p>` : ''}
+      <div class="pro-preset-grid">${visible.map(({id,look,purpose})=>html`<div class="pro-preset-card">
+        <button type="button" data-act="professional-preset" data-id="${id}" data-f="${id}"
+          title="${purpose}" ${!eligible(p) || precisionColor(p) ? 'disabled' : ''}>
+          ${p ? html`<img alt="" src="${p.thumb}" data-preset-thumb="${id}">` : ''}
+          <span class="pro-preset-label">${look.name}</span><small data-preset-status="${id}"></small>
+        </button>
+        <button type="button" class="pro-preset-star" data-act="preset-star" data-id="${id}" data-f="star-${id}"
+          aria-label="收藏${look.name}" aria-pressed="${D.meta.favorites.includes(look.name)}">${D.meta.favorites.includes(look.name) ? '★' : '☆'}</button>
+      </div>`)}</div>
+      ${visible.length ? '' : html`<p class="tiny">没有符合条件的预设。</p>`}`;
+  }
   function filterHTML(p) {
     const s = p ? st(p) : null;
     const lib = S.lib;
-    return html`<h2>滤镜</h2><button class="wide" style="margin-top:10px" data-act="library">管理滤镜与 LUT…</button>
+    return html`<h2>滤镜</h2><div id="colorTrialHost"></div>
+      <button class="wide" style="margin-top:10px" data-act="library">预设库与 LUT…</button>
+      <button class="wide" data-act="materials" data-kind="recipe">从本地素材中心选…</button>
       <p class="lead">从参考图估算光色，或套用保存好的配方。</p>
       <button type="button" class="main wide" data-act="reference" data-f="ref" ${p ? '' : 'disabled'}>选择参考图提取…</button>
       <div class="row deepRow"><button class="small" data-act="pair" ${p?'':'disabled'}>前后双图反推…</button><button class="small" data-act="adapt" ${p?'':'disabled'}>自适应追色…</button></div>
       ${s && s.layer ? layerHTML(s.layer) : html`<p class="tiny" style="margin-top:8px">${p ? '套用后可以调强度，再次套用不会叠加。' : '打开照片后才能提取和套用。'}</p>`}
-      ${LOOKS.length ? html`<h3>内置风格</h3><div class="chips">${LOOKS.map((L, k) => html`<button type="button" class="chip${s && s.layer && s.layer.title === L.name ? ' on' : ''}" data-act="preset" data-n="${k}" data-f="chip${k}" ${p ? '' : 'disabled'}>${L.name}</button>`)}</div>` : ''}
+      ${professionalHTML(p)}
+      ${LOOKS.length ? html`<h3>基础风格</h3><div class="chips">${LOOKS.map((L, k) => html`<button type="button" class="chip${s && s.layer && s.layer.title === L.name ? ' on' : ''}" data-act="preset" data-n="${k}" data-f="chip${k}" ${p ? '' : 'disabled'}>${L.name}</button>`)}</div>` : ''}
       <hr>
       <div class="row"><h3 style="margin:0">我的配方 · ${lib.length}</h3><span class="sp"></span><button type="button" class="small" data-act="lib-import" data-f="libimport">导入配方…</button></div>
       <button type="button" class="wide" style="margin-top:10px" data-act="lib-save" data-f="libsave" ${p ? '' : 'disabled'}>保存当前配方…</button>
       ${lib.length ? lib.map((L, j) => html`<div class="libitem${S.libNew.has(L.name) ? ' new' : ''}">
-          <button type="button" class="apply" data-act="lib-apply" data-n="${j}" data-f="lib${j}" title="套用「${L.name}」" ${p ? '' : 'disabled'}><span class="lname">${L.name}</span><span class="lsum">${summary(L.v, 3)}</span></button>
+          <button type="button" class="apply" data-act="lib-apply" data-n="${j}" data-f="lib${j}" title="套用「${L.name}」" ${p ? '' : 'disabled'}><span class="lname">${L.name}</span><span class="lsum">${L.record ? Object.keys(L.record.params).map(k=>colorLabels[k]).join(' · ') : summary(L.v,3)}</span></button>
           <button type="button" class="small" data-act="lib-export" data-n="${j}" data-f="libx${j}" aria-label="导出配方「${L.name}」">导出…</button>
         </div>`)
         : html`<p class="tiny" style="margin-top:10px">还没有配方。调好一张照片后点「保存当前配方」，或导入配方文件。</p>`}
-      <div class="notice">配方只含八项光色数值，不含照片、文件路径或人物信息。导入损坏的文件不会改变当前照片。</div>`;
+      <div class="notice">配方可保存基础光色、曲线、HSL、细节和色表。只保存勾选的调色组。</div>`;
   }
 
   function historyHTML(p) {
@@ -1048,6 +1088,7 @@
     if (!p) return;
     if (S.curId !== p.id) {
       window.AIUI?.leave();
+      discardColor(false);
       clearTrial();
       clearNative(p);
       invalidateEffect();
@@ -1182,21 +1223,309 @@
   }
 
   /* ---------- 快修与滤镜 ---------- */
-  function applyLook(L) {
-    const p = photo(); if (!p || !L) return;
-    const s = st(p), base = curBase(p);
-    const lay = normLayer({ ...YJ.layer(clean(L.name, 64) || '配方', clampV(L.v), 'all', base.slice()), mix: 100 });
-    const nextV = clampV(YJ.blend(lay));
-    const go = () => { rememberLook(L.name); edit(`套用「${lay.title}」`, n => { n.layer = lay; n.v = nextV; }); };
-    if (!s.layer && IDS.some(i => s.v[i] !== 0 && s.v[i] !== nextV[i])) {
-      modal({
-        title: '覆盖手动调整的数值？',
-        body: html`<p>套用「${lay.title}」会替换下面这些手动调整。确定后一次撤销即可还原。</p>${diffListHTML(s.v, nextV)}`,
-        ok: '套用', onOk: () => go,
-      });
+  /* ---------- 预设会话 ---------- */
+  let colorTrial = null, colorRevision = 0, materialTxn = false, retryColor = null;
+  let presetCategory = '全部', presetQuery = '';
+  const colorLabels = {basic:'基础光色',tone:'专业光色',curves:'曲线',hsl:'HSL 八色段',detail:'细节质感',lut:'3D LUT'};
+  const precisionColor = p => hpOn(p) || !!(p && p.meta?.bitDepth > 8);
+  const eligible = p => p && !p.missing && !p.pending && !D.broken;
+  const bindingFor = p => ({photoId:p.id,baseIdx:p.idx,projectEpoch:projectGen});
+  const colorModes = ['quick','filter'];
+  const colorBound = t => t && photo() === t.p && !t.p.missing && !t.p.pending && !D.broken &&
+    t.p.idx === t.binding.baseIdx && t.p.log === t.log && st(t.p) === t.step && t.binding.projectEpoch === projectGen;
+  const colorCurrent = t => !!t && colorTrial === t && colorBound(t) && colorModes.includes(S.mode);
+  const colorOp = async (op,data) => {
+    const result = await YJ.call(op,data);
+    if (result?.cancelled || result?.ok !== true) throw Error(result?.message || '操作未完成，请重试。');
+    return result;
+  };
+  const comparable = value => JSON.stringify(value,(_, x) =>
+    x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k => [k,x[k]])) : x);
+  const sameValue = (a,b) => a === b || comparable(a) === comparable(b);
+  const sameLook = (a,b) => !!a && !!b && sameValue(YJ.color.paramsOf(a),YJ.color.paramsOf(b));
+  const sameEdits = (a,b) => sameValue(a.v,b.v) && sameValue(a.pro || {},b.pro || {});
+  function discardColor(redraw = true) {
+    const t = colorTrial;
+    if (!t) { retryColor = null;return; }
+    colorTrial = null;
+    clearTimeout(t.timer);
+    S.split = t.split;
+    if (styleTrial?.color) clearTrial();
+    if (redraw) renderPanel();
+  }
+  function updateColorBar() {
+    const host = $('colorTrialHost');
+    if (!host) return;
+    const t = colorTrial;
+    const p = photo();
+    for (const badge of $('panel').querySelectorAll('[data-preset-status]')) {
+      const look = window.YJPresets.find(x=>x.id === badge.dataset.presetStatus).look;
+      const active = p && st(p).layer?.groups ? YJ.color.layerRecipe(st(p).layer) : null;
+      const previewing = t?.look.name === look.name && sameLook(t.look,look);
+      badge.textContent = previewing ? '预览中' : precisionColor(p) ? '高精度不可用' :
+        active?.name === look.name && sameLook(active,look) ? '✓ 已应用' : '';
+      badge.closest('button').classList.toggle('on',previewing);
+    }
+    if (!t) {
+      if (retryColor && colorBound(retryColor)) {
+        setHTML(host,html`<div class="notice" role="status">
+          ${retryColor.message} <button type="button" class="small" data-act="retry-color">重试</button>
+        </div>`);
+      } else host.replaceChildren();
       return;
     }
-    go();
+    if (!$('colorTrialMix')) {
+      setHTML(host,html`<section class="color-trial" aria-label="滤镜预览">
+        <div class="row"><strong id="colorTrialName"></strong><span class="sp"></span><output id="colorTrialPercent" for="colorTrialMix"></output></div>
+        <input id="colorTrialMix" type="range" min="0" max="100" step="1" aria-label="滤镜预览强度">
+        <p id="colorTrialStatus" role="status"></p>
+        <div class="row"><button type="button" data-act="color-cancel">取消</button><span class="sp"></span><button id="colorTrialApply" class="main" type="button" data-act="color-apply">应用</button></div>
+      </section>`);
+      $('colorTrialMix').oninput = e => changeColorMix(Number(e.target.value));
+    }
+    $('colorTrialName').textContent = t.look.name;
+    $('colorTrialMix').value = t.mix;
+    $('colorTrialMix').setAttribute('aria-valuetext',`强度 ${t.mix}%`);
+    $('colorTrialMix').disabled = t.applying;
+    $('colorTrialPercent').textContent = t.mix + '%';
+    $('colorTrialStatus').textContent = t.applying ? '正在核对并应用…' : t.result
+      ? !colorCanApply(t) ? '当前有效调色值相同。' : colorDiff(t).length ? '应用时需要确认将被覆盖的手动调整。' : '预览就绪 · 尚未写入记录'
+      : '正在生成预览…';
+    $('colorTrialApply').disabled = !colorCanApply(t) || t.applying;
+    host.querySelector('[data-act="color-cancel"]').disabled = t.applying;
+  }
+  const colorCanApply = t => !!t.result && (!sameEdits(t.step,t.result) || (t.mix === 0 && !!t.step.layer));
+  function beginColor(look,{source=null,mix,auto=false}={}) {
+    const p = photo();
+    if (!eligible(p) || S.busy || materialTxn || colorTrial?.applying) return false;
+    retryColor = null;
+    const params = YJ.color.paramsOf(look);
+    if (precisionColor(p) && Object.keys(params).some(k => k !== 'basic')) {
+      toast('高精度照片仅支持基础光色。专业预设、扩展配方和色表请用于 8 位 JPEG 或 PNG。');
+      return false;
+    }
+    const existing = colorCurrent(colorTrial) ? colorTrial : null;
+    if (!existing) {
+      clearTrial();
+      const step = st(p);
+      const active = step.layer?.groups ? YJ.color.layerRecipe(step.layer) : null;
+      const initial = mix ?? (sameLook(active,look) ? step.layer.mix : 100);
+      colorTrial = {p,step,log:p.log,binding:bindingFor(p),look,source,mix:initial,split:S.split,view:S.view,
+        running:false,result:null,applying:false,auto};
+      styleTrial = {p,view:S.view,color:true,ready:false};
+      ++paintSeq;pendingFrame=null;frameKey='';clearTimeout(nativeTimer);nativeTimer=0;
+      cancelAnimationFrame(paintTick);
+      if (!colorModes.includes(S.mode)) { S.mode = 'filter';renderNav(); }
+      if (S.view === 'orig') S.view='after';
+      paint();renderHeader();
+      if (!$('colorTrialHost')) renderPanel();
+    } else {
+      existing.look = look;
+      existing.source = source;
+      existing.auto = auto;
+      if (mix !== undefined) existing.mix = mix;
+    }
+    enqueueColor(colorTrial);
+    return true;
+  }
+  function enqueueColor(t) {
+    t.rev = ++colorRevision;
+    t.result = null;
+    if (styleTrial?.color) styleTrial.ready = false;
+    clearTimeout(t.timer);
+    t.timer = setTimeout(() => runColor(t),45);
+    updateColorBar();
+  }
+  function changeColorMix(mix) {
+    const t = colorTrial;
+    if (!colorCurrent(t) || t.applying || !Number.isInteger(mix) || mix < 0 || mix > 100 || t.mix === mix) return;
+    t.mix = mix;enqueueColor(t);
+  }
+  // One active native render and one newest draft, including across photo changes.
+  let colorRendering = false, latestColor = null;
+  let presetObserver, presetThumbs = null, thumbQueue = [];
+  function watchPresetThumbnails(p) {
+    presetObserver?.disconnect();
+    thumbQueue = [];
+    if (!eligible(p) || precisionColor(p) || S.mode !== 'filter') return;
+    const step = st(p);
+    if (presetThumbs?.p !== p || presetThumbs.step !== step || presetThumbs.epoch !== projectGen) {
+      presetThumbs = {p,step,epoch:projectGen,images:new Map()};
+    }
+    const cache = presetThumbs;
+    presetObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        presetObserver.unobserve(entry.target);
+        thumbQueue.push({node:entry.target,cache});
+      }
+      void renderPresetThumbnail();
+    },{root:$('panel')});
+    for (const node of $('panel').querySelectorAll('[data-preset-thumb]')) {
+      const src = cache.images.get(node.dataset.presetThumb);
+      if (src) node.src = src;
+      else presetObserver.observe(node);
+    }
+  }
+  async function renderPresetThumbnail() {
+    if (colorRendering || colorTrial || S.busy || materialTxn || S.mode !== 'filter') return;
+    const next = thumbQueue.shift();
+    if (!next) return;
+    const {node,cache} = next, {p,step,epoch} = cache;
+    const current = () => cache === presetThumbs && S.mode === 'filter' &&
+      photo() === p && st(p) === step && projectGen === epoch;
+    if (!node.isConnected || !current()) { void renderPresetThumbnail();return; }
+    colorRendering = true;
+    try {
+      const id = node.dataset.presetThumb, look = window.YJPresets.find(x=>x.id === id).look;
+      const binding = bindingFor(p), revision = ++colorRevision;
+      const result = await colorOp('colorPreview',{...binding,revision,v:step.v,pro:step.pro || {},
+        layer:step.layer || null,look,mix:100,format:'png',bg:null,watermark:null});
+      if (!current() || result.revision !== revision || !Object.keys(binding).every(k=>binding[k] === result[k]) ||
+          !window.MaterialsUI.png(result.src)) return;
+      const img = new Image();
+      img.src = result.src;
+      await img.decode();
+      if (!current()) return;
+      const thumb = document.createElement('canvas');
+      const scale = Math.min(1,160 / Math.max(img.naturalWidth,img.naturalHeight));
+      thumb.width = Math.max(1,Math.round(img.naturalWidth * scale));
+      thumb.height = Math.max(1,Math.round(img.naturalHeight * scale));
+      thumb.getContext('2d').drawImage(img,0,0,thumb.width,thumb.height);
+      const src = thumb.toDataURL('image/png');
+      cache.images.set(id,src);
+      if (node.isConnected) node.src = src;
+    } catch {
+      if (current() && node.isConnected) node.title = '预设缩略图暂不可用，仍可打开预览';
+    } finally {
+      colorRendering = false;
+      const queued = latestColor;
+      latestColor = null;
+      if (queued && colorCurrent(queued)) { clearTimeout(queued.timer);void runColor(queued); }
+      else void renderPresetThumbnail();
+    }
+  }
+  async function runColor(t) {
+    if (!colorCurrent(t)) return;
+    if (colorRendering) { latestColor = t;return; }
+    colorRendering = true;
+    const rev = t.rev;
+    const current = () => colorCurrent(t) && t.rev === rev;
+    try {
+      const {step,binding,look,mix,p} = t;
+      const format = S.format === 'jpeg' && (!isTransparentPhoto(p) || S.bg) ? 'jpeg' : 'png';
+      const result = await colorOp('colorPreview',{...binding,revision:rev,v:step.v,pro:step.pro || {},
+        layer:step.layer || null,look,mix,format,bg:format === 'jpeg' ? S.bg || null : null,watermark:S.watermark || null});
+      if (!current()) return;
+      if (result.revision !== rev || !Object.keys(binding).every(k => binding[k] === result[k]) ||
+          !Array.isArray(result.v) || result.v.length !== 10 || !result.pro || !Object.hasOwn(result,'layer') ||
+          !window.MaterialsUI.png(result.src)) throw Error('预览与当前照片不匹配，请重新预览。');
+      const image = new Image();
+      image.src = result.src;
+      await image.decode();
+      if (!current()) return;
+      if (image.naturalWidth !== result.width || image.naturalHeight !== result.height) throw Error('预览尺寸不匹配。');
+      const geometry = Object.fromEntries(['turn','flipX','flipY','tiltX','tiltY','angle','crop']
+        .filter(k => step.pro?.[k] != null).map(k => [k,step.pro[k]]));
+      const geometryKey = JSON.stringify(geometry);
+      let original = p.src;
+      if (Object.keys(geometry).length) {
+        original = p.geometry === geometryKey && p.geomSrc ? p.geomSrc :
+          (await requestPreview({id:p.id,v:YJ.zero(),pro:geometry},() => {
+            if (!current()) throw Error('预览已过期。');
+          })).src;
+        if (!current()) return;
+        const baseImage = new Image();baseImage.src = original;await baseImage.decode();
+        if (!current()) return;
+      }
+      const c = $('after');
+      c.width=image.naturalWidth;c.height=image.naturalHeight;
+      c.getContext('2d').drawImage(image,0,0);c.dataset.id=p.id;
+      $('base').src=original;$('base').dataset.geometry='color-trial';
+      $('effect').classList.remove('stale');
+      p.outputRatio = c.width / c.height;
+      styleTrial.ready = true;t.result = {v:result.v,pro:result.pro,layer:result.layer};
+      paint();updateColorBar();
+      if (t.auto && !t.adjusting) await applyColor();
+    } catch (error) {
+      if (current()) {
+        const {look,source,mix,step,p,binding,log} = t;
+        retryColor = {look,source,mix,step,p,binding,log,message:error.message || '预览失败，已恢复原效果。'};
+        discardColor();
+      }
+    } finally {
+      colorRendering = false;
+      const queued = latestColor;latestColor = null;
+      if (queued && colorCurrent(queued) && (queued !== t || queued.rev !== rev)) {
+        clearTimeout(queued.timer);
+        void runColor(queued);
+      }
+    }
+  }
+  function colorDiff(t) {
+    if (!t.result || t.step.layer) return [];
+    const changes = [];
+    for (const group of Object.keys(YJ.color.paramsOf(t.look))) {
+      const a = YJ.color.projectGroup(t.step,group), b = YJ.color.projectGroup(t.result,group);
+      const neutral = YJ.color.projectGroup({v:YJ.zero(),pro:{}},group);
+      const names = group === 'curves' ? ['总曲线','红曲线','绿曲线','蓝曲线'] :
+        group === 'hsl' ? ['红','橙','黄','绿','青','蓝','紫','洋红'] : null;
+      if (group === 'lut') {
+        if (a && !sameValue(a,b)) changes.push(['3D LUT',a.size+'³',b ? b.size+'³（替换色表）' : '无']);
+        continue;
+      }
+      for (const key of Object.keys(a)) {
+        if (sameValue(a[key],neutral[key]) || sameValue(a[key],b[key])) continue;
+        changes.push([(names?.[key] || key),String(a[key]),String(b[key])]);
+      }
+    }
+    return changes;
+  }
+  async function applyColor(confirmed = null) {
+    const t = colorTrial;
+    if (!colorCurrent(t) || !colorCanApply(t) || t.applying) return;
+    const rev = t.rev;
+    const differences = colorDiff(t);
+    if (differences.length && confirmed !== rev) {
+      modal({title:'覆盖手动调整？',
+        body:html`<p>以下非默认手调会被替换。可以返回预览调整强度。</p><div class="difflist">${differences.map(([name,a,b]) =>
+          html`<div><span>${name}</span><b>${a} → ${b}</b></div>`)}</div>`,
+        ok:'确认应用',cancel:'返回预览',onOk:()=>() => applyColor(rev)});
+      return;
+    }
+    t.applying = true;updateColorBar();
+    const valid = () => colorCurrent(t) && t.rev === rev;
+    try {
+      if (t.source) {
+        const current = await materialLook(t.source);
+        if (!valid()) return;
+        if (current.name !== t.look.name || !sameLook(current,t.look)) throw Error('素材已变化，请重新选择。');
+      }
+      const label = t.auto ? `滤镜强度 ${t.mix}%` : t.mix === 0 ? '移除滤镜' : `套用「${t.look.name}」`;
+      await colorOp('checkColorState',{state:snapshot({candidate:{p:t.p,next:t.result,label}})});
+      if (!valid()) return;
+      const {p,result,look,source} = t;
+      discardColor(false);
+      if (commit(p,label,result,{colorVerified:true}) && !source && result.layer) rememberLook(look.name);
+    } catch (error) {
+      if (valid()) { discardColor();toast(error.message || '未能应用配方。'); }
+    } finally {
+      t.applying = false;
+      if (colorCurrent(t)) updateColorBar();
+    }
+  }
+  function applyLook(entry) {
+    if (entry) beginColor(YJ.color.pack(entry));
+  }
+  function beginStrength(p,mix,commitAtRelease) {
+    const layer = st(p).layer, look = YJ.color.layerRecipe(layer);
+    if (colorCurrent(colorTrial) && colorTrial.auto && colorTrial.mix === mix && sameLook(colorTrial.look,look)) {
+      colorTrial.adjusting = !commitAtRelease;
+      if (commitAtRelease && colorTrial.result) void applyColor();
+      return;
+    }
+    if (!beginColor(look,{mix,auto:true})) return;
+    colorTrial.adjusting = !commitAtRelease;
   }
 
   async function pickReference() {
@@ -1299,48 +1628,55 @@
 
   /* ---------- 配方库 ---------- */
   function normLib(a) {
-    if (!Array.isArray(a)) throw new Error('配方库数据无效');
-    return a.filter(x => x && typeof x.name === 'string' && Array.isArray(x.v))
-      .map(x => ({ name: clean(x.name, 64) || '未命名配方', v: clampV(x.v) }));
+    if (!Array.isArray(a)) throw Error('配方库数据无效');
+    return a.map(item => YJ.color.unpack(YJ.color.pack(item)));
   }
   function saveLook() {
-    const p = photo(); if (!p) return;
-    const v = clampV(st(p).v);
+    const p = photo(); if (!eligible(p)) return;
+    const step = st(p);
     let n = S.lib.length + 1;
     while (S.lib.some(x => x.name === `我的配方 ${n}`)) n++;
-    modal({
-      title: '保存当前配方',
-      body: html`<p class="lead">保存当前照片的八项光色数值，可以套用到其他照片或导出成文件。</p>
-        <label class="field">名称<input type="text" id="lookName" maxlength="24" value="我的配方 ${n}" autocomplete="off" spellcheck="false"></label>
-        <p id="lookErr" class="err" role="alert"></p>
-        <div class="diff">${IDS.filter(i => v[i] !== 0).map(i => html`<span>${NAMES[i]} ${signed(i, v[i])}</span>`)}</div>
-        ${IDS.every(i => v[i] === 0) ? html`<p class="tiny">当前数值全部为 0，保存后套用不会改变照片。</p>` : ''}`,
-      ok: '保存',
-      onOpen: d => { const i = d.querySelector('#lookName'); i.focus(); i.select(); },
-      onOk: () => {
-        const input = $('lookName');
-        const raw = input.value, name = cleanName(raw);
-        if (!name) { $('lookErr').textContent = '请输入名称，不能只有空格或符号。'; input.focus(); return false; }
-        let label = name, j = 1;
-        while (S.lib.some(x => x.name === label)) label = `${name.slice(0, 19)} (${++j})`;
-        const changed = label !== raw.trim();
+    const groups = YJ.color.groups.filter(k => k !== 'lut' || step.pro?.lut);
+    const enabled = group => group !== 'lut' && !sameValue(
+      YJ.color.projectGroup(step,group),YJ.color.projectGroup({v:YJ.zero(),pro:{}},group));
+    modal({title:'保存当前配方',
+      body:html`<label class="field">名称<input type="text" id="lookName" maxlength="24" value="我的配方 ${n}" autocomplete="off"></label>
+        <div class="recipe-options">${groups.map(group=>html`<label><input type="checkbox" data-recipe-group="${group}" ${enabled(group) ? 'checked' : ''}>${colorLabels[group]}
+          ${group === 'lut' ? html`<small>${step.pro.lut.size}³ · 仅加入获准分享的色表</small>` : ''}</label>`)}</div>
+        <p id="recipeCount" role="status"></p>
+        <p class="tiny">仅保存已提交的调色值。排除构图、人像、保护点、局部、换底、生成结果、水印与文件路径。</p>
+        <p id="lookErr" class="err" role="alert"></p>`,
+      ok:'保存',
+      onOpen:d => {
+        const update = () => {
+          const selected = [...d.querySelectorAll('[data-recipe-group]:checked')];
+          $('recipeCount').textContent = selected.length + ' 组' + (selected.length ? ' · ' + selected.map(el=>colorLabels[el.dataset.recipeGroup]).join('、') : '');
+          $('dlgOk').disabled = selected.length === 0;
+        };
+        d.querySelectorAll('[data-recipe-group]').forEach(i => i.onchange = update);
+        update();$('lookName').focus();$('lookName').select();
+      },
+      onOk:() => {
+        let record;
+        try {
+          const selection = [...dlg.querySelectorAll('[data-recipe-group]:checked')].map(el=>el.dataset.recipeGroup);
+          record = YJ.color.recipe($('lookName').value,step,selection);
+        } catch (error) { $('lookErr').textContent = error.message;return false; }
         return async () => {
-          const lib = await busy('正在保存配方…', () => YJ.save(label, v));
-          if (lib == null) { toast('已取消保存'); return; }
+          const lib = await busy('正在保存配方…',()=>YJ.color.saveRecord(record));
           S.lib = normLib(lib);
-          S.libNew = new Set([label]);
-          renderPanel();
-          toast(`已保存配方「${label}」${changed ? '（已调整名称中的空格、符号或重名）' : ''}`);
+          S.libNew = new Set([lib[0].name]);
+          renderPanel();toast(`已保存配方「${lib[0].name}」`);
         };
       },
     });
   }
   async function importLook() {
-    const before = new Set(S.lib.map(x => x.name + JSON.stringify(x.v)));
+    const before = new Set(S.lib.map(x => x.name + JSON.stringify(YJ.color.pack(x))));
     const lib = await busy('正在导入配方…', () => YJ.importLook());
     if (lib == null) { toast('已取消导入配方'); return; }
     S.lib = normLib(lib);
-    const added = S.lib.filter(x => !before.has(x.name + JSON.stringify(x.v)));
+    const added = S.lib.filter(x => !before.has(x.name + JSON.stringify(YJ.color.pack(x))));
     S.libNew = new Set(added.map(x => x.name));
     S.mode = 'filter';
     refresh();
@@ -1348,7 +1684,7 @@
   }
   async function exportLook(j) {
     const L = S.lib[j]; if (!L) return;
-    const r = await busy('正在导出配方…', () => YJ.exportLook({ name: L.name, v: L.v.slice() }));
+    const r = await busy('正在导出配方…', () => YJ.exportLook(L));
     if (!r || r.cancelled) { toast('已取消导出配方'); return; }
     toast(`已导出配方到 ${clean(r.path, 300)}`);
   }
@@ -1910,9 +2246,50 @@
     revision++;status('正在保存…');
     clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(()=>{}),240);
   }
+  function packProjectTable(lut) {
+    if (lut.name !== undefined || lut.size < 33) return lut;
+    const {size,values} = lut;
+    const use32 = values.every(x=>Math.fround(x) === x), stride=use32 ? 4 : 8;
+    const buffer = new DataView(new ArrayBuffer(values.length*stride));
+    values.forEach((number,i)=>use32 ? buffer.setFloat32(i*stride,number,true) : buffer.setFloat64(i*stride,number,true));
+    const bytes = new Uint8Array(buffer.buffer);
+    let text = '';
+    for (let i=0;i<bytes.length;i+=16384) text += String.fromCharCode(...bytes.subarray(i,i+16384));
+    return {size,rgb:(use32?'f32.':'f64.')+btoa(text)};
+  }
+  function unpackProjectTable(table) {
+    if (!table || !Number.isInteger(table.size) || table.size < 2 || table.size > 65) throw Error('工程色表尺寸无效。');
+    const {size,rgb,values,name} = table;
+    if (rgb === undefined) {
+      if (!YJ.color.validLut({size,values})) throw Error('工程色表数值无效。');
+      return name === undefined ? {size,values} : {size,values,name};
+    }
+    if (typeof rgb !== 'string') throw Error('工程色表编码无效。');
+    const stride = rgb.startsWith('f32.') ? 4 : rgb.startsWith('f64.') ? 8 : 0;
+    const base64 = rgb.slice(4), count = 3*size**3, expected = count*stride;
+    if (!stride || size < 33 || Object.keys(table).length !== 2 || base64.length !== 4*Math.ceil(expected/3)) throw Error('工程色表长度无效。');
+    const text = atob(base64);
+    if (text.length !== expected || btoa(text) !== base64) throw Error('工程色表编码无效。');
+    const view = new DataView(Uint8Array.from(text,byte=>byte.charCodeAt(0)).buffer);
+    const decoded = Array.from({length:count},(_,i)=>stride === 4 ? view.getFloat32(i*stride,true) : view.getFloat64(i*stride,true));
+    if (!YJ.color.validLut({size,values:decoded})) throw Error('工程色表数值无效。');
+    return {size,values:decoded};
+  }
+
   function snapshot(opts={}){
-    const photos=S.photos.map(({id,name,width,height,log,idx,checked,stars,flag,review,failed,points,layers,masks,versions})=>
-      ({id,name,width,height,log,idx,checked,stars,flag,review,failed:!!failed,points,layers,masks,versions}));
+    const photos=S.photos.map(p=>{
+      const {id,name,width,height,log,idx,checked,stars,flag,review,failed,points,layers,masks,versions}=p;
+      const row={id,name,width,height,log,idx,checked,stars,flag,review,failed:!!failed,points,layers,masks,versions};
+      if (opts.candidate?.p === p) {
+        const {next,label} = opts.candidate;
+        row.log = log.slice(0,idx+1);
+        row.log.push({...next,name:label});
+        if (row.log.length > 300) row.log.splice(1,1);
+        row.idx = row.log.length-1;
+        syncSlots(row,next.pro);
+      }
+      return row;
+    });
     const jobs=D.jobs.map(j=>{
       const copy={...j,rows:j.rows.map(r=>{
         const row={...r};
@@ -1929,7 +2306,10 @@
       mode:S.mode==='tether'?'quick':S.mode,...(S.printSettings?{printSettings:S.printSettings}:{}),format:S.format,icc:S.icc,...(S.naming?{naming:S.naming}:{}),...(S.watermark?{watermark:S.watermark}:{}),batches:S.batches,jobs},(key,val)=>{
         if(DROP_SNAP.has(key))return undefined;
         if(key!=='lut'||!val?.values)return val;
-        const str=JSON.stringify(val);if(!index.has(str)){index.set(str,tables.length);tables.push(val);}
+        const {size,values,name,...extra}=val;
+        // Keep unexpected fields distinguishable so deduplication cannot hide them from validation.
+        const str=JSON.stringify({size,values,name,...extra});
+        if(!index.has(str)){index.set(str,tables.length);tables.push(packProjectTable(val));}
         return {table:index.get(str)};
       }));
     state.tables=tables;return state;
@@ -2033,8 +2413,9 @@
   }
   function restore(res){
     const raw=res.state;
+    const runtimeTables=raw?.tables?.map(unpackProjectTable);
     const state=raw?validState(JSON.parse(JSON.stringify({...raw,tables:undefined}),(key,v)=>{
-      if(key==='lut'&&v?.table!=null){const lut=raw.tables?.[v.table];if(!lut)throw Error('工程缺少色表');return lut;}
+      if(key==='lut'&&v?.table!=null){const lut=Number.isInteger(v.table) && runtimeTables?.[v.table];if(!lut)throw Error('工程缺少色表');return lut;}
       return v;
     })):{photos:[],jobs:[],batches:[]};
     const files=new Map((res.photos||[]).map(ph=>[ph.id,ph]));
@@ -2073,6 +2454,7 @@
     else if(D.jobs.length)toast('有未完成任务，点胶片条上方「续做」查看。');
   }
   async function switchProject(key){
+    discardColor(false);
     window.AIUI?.invalidate();
     window.AIGenUI?.invalidate();
     await busy('正在切换工程…',async()=>{
@@ -2509,16 +2891,118 @@
         });
       }});
   }
+  /* ---------- 素材入口与照片绑定 ---------- */
+  async function materialLook(source,rename=true) {
+    const result = await window.MaterialsUI.op('materialLook',source);
+    const look = result.look;
+    if (result.cancelled || !look) throw Error('素材已不可用，请重新选择。');
+    return YJ.color.pack(rename ? {...look,name:source.kind === 'cube' ? '素材色表' : '素材配方'} : look);
+  }
+  async function applyMaterialBackground(target,source) {
+    const {p,binding,step} = target;
+    if (!colorBound(target) || precisionColor(p) || step.pro?.expand?.enabled) {
+      throw Error('当前照片无法换底。请检查原片、位深与扩图状态。');
+    }
+    if (materialTxn) return false;
+    materialTxn = true;
+    let receipt, accepted = false;
+    try {
+      const response = await window.MaterialsUI.op('materialBackground',{...binding,...source});
+      if (response.cancelled) return false;
+      receipt = response.receipt;
+      const {id,name,sha256,width,height,thumb} = response.asset || {};
+      if (!receipt || typeof id !== 'string' || !/^bg-[0-9a-f-]{36}$/i.test(id) || name !== '素材背景.png' ||
+          !/^[0-9a-f]{64}$/.test(sha256) || !Number.isInteger(width) || width <= 0 ||
+          !Number.isInteger(height) || height <= 0 || !window.MaterialsUI.png(thumb)) {
+        throw Error('背景登记未通过核对。');
+      }
+      const check = () => {
+        if (!colorBound(target)) throw Error('正在编辑的照片已切换。');
+      };
+      check();
+      const bgAsset = {id,name,sha256,width,height};
+      const pro = {...step.pro,cutout:{...step.pro?.cutout,enabled:true,bgMode:'image',
+        bgAsset,bgFit:step.pro?.cutout?.bgFit || 'cover'}};
+      const next = {v:step.v,layer:step.layer,pro};
+      const label = '素材中心换底';
+      const preview = await requestPreview({id:p.id,v:step.v,pro,...(usePreviewOptions(pro) ? previewOptions() : {})},check);
+      if (preview.bgMissing || !preview.src) throw Error('素材背景预览失败。');
+      const image = new Image();image.src = preview.src;await image.decode();
+      check();
+      await colorOp('checkColorState',{state:snapshot({candidate:{p,next,label}})});
+      check();
+      await window.MaterialsUI.op('materialFinish',{...binding,receipt,accept:true});
+      check();
+      backgrounds.set(id,{...bgAsset,thumb});
+      S.mode = 'layers';materialCutout = p;
+      if (!commit(p,label,next)) throw Error('未能提交素材背景。');
+      accepted = true;
+      return true;
+    } finally {
+      if (receipt && !accepted) {
+        try { await window.MaterialsUI.op('materialFinish',{...binding,receipt,accept:false}); } catch {}
+      }
+      materialTxn = false;
+    }
+  }
+  let materialCutout = null;
+  function openMaterials(kind='all',referenceMount) {
+    const p = photo();
+    const target = eligible(p) ? {p,step:st(p),log:p.log,binding:bindingFor(p)} : null;
+    window.MaterialsUI.open({kind,applyReady:!!target,
+      blockReason:kind => {
+        if (D.broken) return '当前工程无法编辑。请修复或打开其他工程。';
+        if (!target) return '请先打开一张可编辑的照片。';
+        if (precisionColor(p) && kind === 'cube') return '高精度照片不能套用 3D LUT。';
+        if (precisionColor(p) && kind === 'background') return '高精度照片不能使用素材换底。';
+        if (kind === 'background' && target.step.pro?.expand?.enabled) return '请先关闭扩图后再换底。';
+        return '';
+      },
+      onClose:used => { if (!used && referenceMount) window.AIGenUI?.discardMaterialReference(); },
+      consume:async (source,intent) => {
+        if (intent === 'import') {
+          const look = await materialLook(source,false);
+          S.lib = await YJ.color.saveRecord(look);
+          S.libNew = new Set([S.lib[0].name]);
+          renderPanel();
+          toast('已导入配方「'+S.lib[0].name+'」');
+          return true;
+        }
+        if (!target || !colorBound(target)) throw Error('当前照片不可编辑，请重新选择。');
+        if (source.kind === 'background') {
+          discardColor();
+          return applyMaterialBackground(target,source);
+        }
+        if (source.kind === 'reference') {
+          discardColor(false);
+          if (S.mode !== 'ai-gen') {
+            S.mode = 'ai-gen';renderNav();renderPanel(true);
+          }
+          const use = window.AIGenUI?.useMaterialReference;
+          if (!use) throw Error('换装参考槽不可用。');
+          return use(source);
+        }
+        const look = await materialLook(source);
+        if (!colorBound(target)) throw Error('当前照片已切换。');
+        if (!beginColor(look,{source})) return false;
+        return true;
+      },
+    });
+  }
+
   const extraActions={
     projects:()=>run(projects),tasks,flag:()=>{photo().flag=!photo().flag;syncStrip();},
     review:()=>{photo().review=!photo().review;syncStrip();},snapshot:saveVersion,
     restore:b=>{const v=photo().versions[+b.dataset.n];commit(photo(),'恢复 · '+v.name,{...clone(v.step),pro:clone(v.step?.pro??{})});},
     relink:()=>run(relink),pair:()=>run(pair),adapt:()=>run(adapt),
-    library:()=>run(()=>window.Library.open({lib:S.lib,meta:D.meta,state:photo()?st(photo()):null,
-      apply:applyLook,dirty:metaDirty,toast,setLib:lib=>{S.lib=lib;renderPanel();},
-      applyLUT:lut=>edit(lut?'应用 3D LUT':'移除 3D LUT',n=>{
-        n.pro=n.pro||{};if(lut)n.pro.lut=lut;else delete n.pro.lut;
-      })}))
+    library:()=>run(async () => {
+      S.lib = await busy('正在读取配方库…',YJ.load);
+      window.Library.open({lib:S.lib,meta:D.meta,state:eligible(photo())?st(photo()):null,
+        apply:applyLook,dirty:metaDirty,toast,setLib:lib=>{S.lib=normLib(lib);renderPanel();},
+        openAssets:()=>openMaterials('recipe'),importLook:()=>run(importLook),saveLook,exportLook:j=>run(()=>exportLook(j)),
+        applyLUT:()=>edit('移除 3D LUT',n=>{ if (n.pro) delete n.pro.lut; })
+      });
+    }),
   };
   $('stars').onchange=e=>{if(photo()){photo().stars=+e.target.value;syncStrip();}};
   $('scope').onchange=e=>{D.scope=e.target.value;S.photos.forEach(p=>{if(!visible(p))p.checked=false;});syncStrip();};
@@ -2533,19 +3017,45 @@
 
   const ACTS = {
     'ai-center': openAICenter,
+    materials:b=>openMaterials(b.dataset.kind),
+    'preset-category':b=>{presetCategory=b.dataset.category;renderPanel();$('panel').querySelector('[data-category="'+CSS.escape(presetCategory)+'"]')?.focus();},
+    'preset-star':b=>{
+      const {look} = window.YJPresets.find(x=>x.id===b.dataset.id);
+      D.meta.favorites = D.meta.favorites.includes(look.name) ? D.meta.favorites.filter(x=>x!==look.name) :
+        [look.name,...D.meta.favorites].slice(0,100);
+      if (!D.legacy) metaDirty();
+      renderPanel();
+      if (!document.activeElement?.closest('.pro-preset-card')) $('panel').querySelector('[data-category="收藏"]')?.focus();
+    },
+    'more-presets':()=>{
+      discardColor(false);S.mode='filter';renderHeader();renderNav();renderPanel(true);paint();
+      $('presetSearch')?.focus();
+    },
+    'retry-color':()=>{
+      if (!retryColor || !colorBound(retryColor) || !colorModes.includes(S.mode)) return;
+      const {look,source,mix} = retryColor;
+      beginColor(look,{source,mix});
+    },
+    'professional-preset':b=>{const item=window.YJPresets.find(x=>x.id===b.dataset.id);if(item)beginColor(item.look);},
     ...extraActions,
     open: () => run(openPhotos, '照片未能导入'),
     'src-info': srcInfo,
     undo, redo,
     view: b => { S.view = b.dataset.v; S.hold = false; renderHeader(); paint(); },
-     mode: b => { if (S.mode === 'ai' && b.dataset.m !== 'ai') window.AIUI?.leave(); if (S.mode === 'ai-gen' && b.dataset.m !== 'ai-gen') window.AIGenUI?.leave?.(); S.mode = b.dataset.m; renderHeader(); renderNav(); renderPanel(true); paint(); },
+     mode: b => { if (b.dataset.m !== S.mode) discardColor(false); if (S.mode === 'ai' && b.dataset.m !== 'ai') window.AIUI?.leave(); if (S.mode === 'ai-gen' && b.dataset.m !== 'ai-gen') window.AIGenUI?.leave?.(); S.mode = b.dataset.m; renderHeader(); renderNav(); renderPanel(true); paint(); },
     preset: b => applyLook(LOOKS[Number(b.dataset.n)]),
     'lib-apply': b => applyLook(S.lib[Number(b.dataset.n)]),
     'lib-export': b => run(() => exportLook(Number(b.dataset.n)), '配方未导出'),
     'lib-import': () => run(importLook, '配方未导入'),
     'lib-save': saveLook,
+    'color-apply': () => run(() => applyColor()),
+    'color-cancel': () => discardColor(),
     reference: () => run(pickReference, '参考图未能使用'),
-    'remove-layer': () => edit('移除滤镜', n => { if (n.layer) { n.v = n.layer.base.slice(); n.layer = null; } }),
+    'remove-layer': () => {
+      const p = photo();
+      if (p && st(p).layer?.groups) { beginStrength(p,0,true);return; }
+      edit('移除滤镜', n => { if (n.layer) { n.v = n.layer.base.slice(); n.layer = null; } });
+    },
     reset: b => setVal(Number(b.dataset.i), 0),
     'reset-all': () => edit('调色全部归零', n => { n.layer = null; IDS.forEach(i => { n.v[i] = 0; }); }),
     jump: b => jump(Number(b.dataset.n)),
@@ -2574,7 +3084,7 @@
     }
     const b = e.target.closest && e.target.closest('[data-act]');
     if (!b || b.disabled || (dlg.open && !dlg.contains(b))) return;
-    if (S.busy) { e.preventDefault(); return; }
+    if (S.busy || materialTxn || colorTrial?.applying) { e.preventDefault(); return; }
     const fn = ACTS[b.dataset.act];
     if (fn) fn(b, e);
   });
@@ -2587,7 +3097,8 @@
   const panel = $('panel');
   panel.addEventListener('input', e => {
     const t = e.target, p = photo();
-    if (!p || S.busy) return;
+    if (t.id === 'presetSearch') { presetQuery=t.value;const end=t.selectionEnd;renderPanel();$('presetSearch')?.setSelectionRange(end,end);return; }
+    if (!p || S.busy || materialTxn || colorTrial?.applying) return;
     if (t.dataset.s != null) {
       const i = Number(t.dataset.s), x = Number(t.value);
       const v = (S.live || st(p).v).slice(); v[i] = x; S.live = v;
@@ -2600,6 +3111,12 @@
     } else if (t.id === 'mix') {
       const L = st(p).layer; if (!L) return;
       const m = Number(t.value);
+      if (L.groups) {
+        $('mixOut').textContent = m + '%';
+        t.style.setProperty('--hi',m + '%');
+        beginStrength(p,m,false);
+        return;
+      }
       S.live = clampV(YJ.blend({ ...L, mix: m }));
       $('mixOut').textContent = m + '%';
       t.style.setProperty('--hi', m + '%');
@@ -2609,7 +3126,7 @@
   });
   panel.addEventListener('change', e => {
     const t = e.target;
-    if (S.busy || !photo()) return;
+    if (S.busy || materialTxn || colorTrial?.applying || !photo()) return;
     if (t.dataset.s != null) setVal(Number(t.dataset.s), Number(t.value));
     else if (t.dataset.num != null) {
       const i = Number(t.dataset.num), x = Math.round(parseFloat(t.value) / UNIT[i].f);
@@ -2617,6 +3134,7 @@
       setVal(i, x);
     } else if (t.id === 'mix') {
       const m = Number(t.value);
+      if (st(photo()).layer?.groups) { beginStrength(photo(),m,true);return; }
       edit(`滤镜强度 ${m}%`, n => { if (n.layer) { n.layer.mix = m; n.v = YJ.blend(n.layer); } });
     }
   });
@@ -2627,6 +3145,18 @@
   });
   panel.addEventListener('keydown', e => {
     const t = e.target;
+    if (e.isComposing) { e.stopPropagation();return; }
+    if (t.matches('.pro-preset-card button') && /^Arrow/.test(e.key)) {
+      const cards = [...panel.querySelectorAll('.pro-preset-card')];
+      const offset = {ArrowLeft:-1,ArrowRight:1,ArrowUp:-3,ArrowDown:3}[e.key];
+      const next = cards[Math.max(0,Math.min(cards.length-1,cards.indexOf(t.closest('.pro-preset-card'))+offset))];
+      if (next) {
+        e.preventDefault();e.stopPropagation();
+        next.querySelector(t.matches('.pro-preset-star') ? '.pro-preset-star' :
+          '[data-act="professional-preset"]:not(:disabled),.pro-preset-star')?.focus();
+        return;
+      }
+    }
     if (e.key === 'Enter' && t.dataset && t.dataset.num != null) { e.preventDefault(); t.dispatchEvent(new Event('change', { bubbles: true })); }
     if (e.key === 'Escape' && t.dataset && t.dataset.num != null) { e.preventDefault(); renderPanel(); }
   });
@@ -2660,12 +3190,17 @@
 
   // 快捷键：输入框聚焦时停用画布快捷键
   document.addEventListener('keydown', e => {
-    if (S.busy) { if (e.key === 'Escape') e.preventDefault(); return; }
+    if (S.busy || materialTxn || colorTrial?.applying) { if (e.key === 'Escape') e.preventDefault(); return; }
     if (document.querySelector('dialog[open]')) return;
     const t = e.target;
-    const typing = !!(t && t.matches && t.matches('input[type=text],input[type=number],textarea,select,[contenteditable="true"]'));
+    const typing = !!(t && t.matches && t.matches('input[type=text],input[type=search],input[type=number],textarea,select,[contenteditable="true"]'));
     const ranged = !!(t && t.matches && t.matches('input[type=range]'));
     const mod = e.metaKey || e.ctrlKey, k = (e.key || '').toLowerCase();
+    if (colorTrial && mod && e.key === 'Enter') { e.preventDefault();void applyColor();return; }
+    if (colorTrial && t?.id === 'colorTrialMix' && e.shiftKey && ['ArrowLeft','ArrowRight'].includes(e.key)) {
+      e.preventDefault();changeColorMix(Math.max(0,Math.min(100,colorTrial.mix + (e.key === 'ArrowRight' ? 10 : -10))));return;
+    }
+    if (colorTrial && e.key === 'Escape') { e.preventDefault();discardColor();return; }
     if (mod && k === 'z' && !typing) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if (mod && k === 'y' && !typing) { e.preventDefault(); redo(); return; }
     if (mod && k === 'o') { e.preventDefault(); ACTS.open(); return; }
