@@ -402,6 +402,7 @@ private func displayName(_ raw: String?, fallback url: URL) -> String {
 
 // Accessed exclusively on the bridge's serial worker. Only opaque session IDs cross to JS.
 final class Photos {
+    private var localResolver: LocalResolve?
     private struct Entry { var url: URL; var sha256: String; var name: String; var hasAlpha: Bool? = nil; var precision: MainImage.Precision? = nil }
     private var files: [String: Entry] = [:]
     private var projectFingerprints: [(id: String, sha256: String)] = []
@@ -784,6 +785,12 @@ final class Photos {
     }
 
     func validateReuse(id: String, pro: Any?, watermark: Any? = nil) throws {
+        if let raw = pro as? Object, raw["localResult"] != nil {
+            let (_,edits) = try localInput(id,verified(id).1,raw)
+            try checkReusedBackground(edits)
+            _ = try watermarkImage(watermark)
+            return
+        }
         if let g = try generatedBase(id,pro) {
             return try g.photos.validateReuse(id:id,pro:g.pro,watermark:watermark)
         }
@@ -976,6 +983,9 @@ final class Photos {
     private func fullPreview(id: String, v: Any?, pro: Any?, format: Format,
                              bg: RGBColor?, watermark: Any?, legacy: Bool) throws -> Object {
         let (entry,original) = try verified(id)
+        if let raw = pro as? Object, raw["localResult"] != nil {
+            return try Self.previewPayload(localOutput(id,original,v,raw,format,"srgb",bg,watermark))
+        }
         try checkColor(original,pro:pro,format:format,icc:"srgb")
         if let g = try generatedBase(id,pro,verifiedEntry:entry) {
             g.photos.inheritedPrecision = original.input.precision.needs8BitConfirmation
@@ -1001,6 +1011,9 @@ final class Photos {
         if flattenPSD && format != "psd" { throw Failure("只有 PSD 预览可以选择合并源图层。") }
         let color = try ExportColor(["icc":icc])
         guard let target = Format(rawValue:format ?? "png") else { throw Failure("导出格式无效。") }
+        if let raw = pro as? Object, raw["localResult"] != nil {
+            return try Self.previewPayload(localOutput(id,verified(id).1,v,raw,target,icc,bg,watermark))
+        }
         let professional = Self.professional(pro)
         if color.icc == "srgb", target == .png || target == .jpeg {
             let wideBasic = try needs8BitConfirmation(id) && Self.basicOnly(pro)
@@ -1060,6 +1073,10 @@ final class Photos {
     func analyzePortrait(id: String) throws -> Object {
         let base = try previewBase(id)
         let analysis = try portraitAnalysis(for: id, image: base)
+        return portraitPayload(id,analysis,base:base,alpha:nil)
+    }
+
+    private func portraitPayload(_ id:String,_ analysis:PortraitAnalysis,base:CGImage,alpha:Bool?) -> Object {
         var faces: [Object] = []
         for face in analysis.faces {
             let landmarks: Object = [
@@ -1089,7 +1106,8 @@ final class Photos {
             faces.append(faceObj)
         }
         let fullAlpha: Bool
-        if let known = files[id]?.hasAlpha {
+        if let alpha { fullAlpha = alpha }
+        else if let known = files[id]?.hasAlpha {
             fullAlpha = known || analysis.hasAlpha
         } else if analysis.hasAlpha {
             fullAlpha = true
@@ -1115,6 +1133,7 @@ final class Photos {
     func previewInpaint(id: String, v: Any?, pro: Any?,
                         target: Any?, protect: Any?, protectPoints: Any?,
                         allowFaces: Any? = nil, usePersonMask: Any? = nil) throws -> Object {
+        if (pro as? Object)?["localResult"] != nil { throw LocalRaster.unsupported }
         if let g = try generatedBase(id,pro) {
             return try g.photos.previewInpaint(id:id,v:v,pro:g.pro,target:target,protect:protect,
                                                protectPoints:protectPoints,allowFaces:allowFaces,usePersonMask:usePersonMask)
@@ -1226,6 +1245,7 @@ final class Photos {
     }
 
     func printImage(_ item: Object, settings: Object, watermark: Any?, confirm8bit: Bool, preview: Bool) throws -> CGImage {
+        try PrintPDF.checkSource(item)
         try PrintPDF.validate(settings)
         guard let id = item["id"] as? String else { throw Failure("请先选择照片。") }
         let (entry, original) = try verified(id)
@@ -1254,6 +1274,17 @@ final class Photos {
         guard let id = item["id"] as? String else { throw Failure("照片未打开，请重新选择。") }
         let (entry, original) = try verified(id)
         do {
+            if let raw = item["pro"] as? Object, raw["localResult"] != nil {
+                guard !options.flattenPSD else { throw LocalRaster.unsupported }
+                let image = try localOutput(id,original,item["v"],raw,format,color.icc,bg,options.watermark)
+                let bytes:Data
+                if format == .png {
+                    let pixels = try AIGenImage.raster(image,image.width,image.height)
+                    bytes = try AIGenImage.encodePixels(pixels,image.width,image.height,limit:330_000_000)
+                } else { bytes = try format.encode(image) }
+                return Rendered(data:bytes,width:image.width,height:image.height,
+                                stem:ExportNaming.sourceStem(entry.name),name:entry.name,sha256:entry.sha256)
+            }
             let image: CGImage
             try checkColor(original,pro:item["pro"],layer:item["layer"],format:format,icc:color.icc)
             if format != .tiff16 && !color.confirmed && original.input.precision.needs8BitConfirmation {
@@ -1335,6 +1366,7 @@ extension Photos {
         var needs = false
         for (index, item) in items.enumerated() {
             try page(index) {
+                try PrintPDF.checkSource(item)
                 _ = try EditInput.object(item, ["id","v","pro"], "印刷照片")
                 guard let id = item["id"] as? String, !id.isEmpty else { throw Failure("请先选择照片。") }
                 _ = try Color(item["v"])
@@ -1395,6 +1427,12 @@ extension Photos {
     }
 
     func analyzePortrait(id: String, pro: Any?) throws -> Object {
+        if let raw = pro as? Object, raw["localResult"] != nil {
+            let (base,_) = try localInput(id,verified(id).1,raw)
+            let small = try Self.analysisImage(base)
+            return portraitPayload(id,PortraitVision.analyze(small),base:small,
+                                   alpha:Original.hasTranslucentPixels(base))
+        }
         if let g = try generatedBase(id,pro) {
             try Pro.validate(g.pro)
             _ = try g.photos.verified(id).1.document(g.pro)
@@ -1433,6 +1471,7 @@ extension Photos {
     }
 
     func generationBase(id: String, v: Any?, pro: Any?, confirm8bit: Bool) throws -> CGImage {
+        if (pro as? Object)?["localResult"] != nil { throw LocalRaster.unsupported }
         do {
             let (entry,source) = try verified(id)
             guard confirm8bit || !source.input.precision.needs8BitConfirmation else {
@@ -1539,5 +1578,182 @@ extension Photos {
         guard matches(), let data = try? Local.read(pending.url,limit:96*1024*1024),
               ProjectDisk.digest(data) == source.sha256, matches() else { return }
         _ = unlinkat(fd,file,0)
+    }
+}
+
+extension Photos {
+    func bindLocalResults(_ resolve:@escaping LocalResolve) { localResolver = resolve }
+
+    // A valid matrix sRGB ICC (e.g. LittleCMS) need not have an Apple
+    // color-space name. Check D50 primaries and the transfer function, not
+    // the editable description. Do not accept profiles with overriding LUTs.
+    private static func localSRGB(_ space:CGColorSpace) -> Bool {
+        guard space.model == .rgb else { return false }
+        if space.name == CGColorSpace.sRGB { return true }
+        guard let data = space.copyICCData() as Data?, (132...16*1024*1024).contains(data.count) else { return false }
+        if data == srgb.copyICCData() as Data? { return true }
+        let b = [UInt8](data)
+        func word(_ i:Int)->Int { b[i..<i+4].reduce(0){$0*256+Int($1)} }
+        func tag(_ i:Int)->String { String(decoding:b[i..<i+4],as:UTF8.self) }
+        let n = word(128)
+        guard word(0)==b.count, tag(16)=="RGB ", tag(20)=="XYZ ", n<=128,132+12*n<=b.count else { return false }
+        let primaries:[String:[Double]] = ["rXYZ":[0.43604,0.22249,0.01392],
+            "gXYZ":[0.38511,0.71690,0.09706],"bXYZ":[0.14305,0.06061,0.71391],
+            "wtpt":[0.9642,1,0.8249]]
+        var found = Set<String>()
+        for i in 0..<n {
+            let at = 132+12*i, key = tag(at), start = word(at+4), size = word(at+8)
+            guard size>=8, start>=132+12*n,start+size<=b.count,found.insert(key).inserted else { return false }
+            var expected:[Double], offset:Int
+            if let xyz = primaries[key] {
+                guard tag(start)=="XYZ " else { return false }
+                expected = xyz; offset = 8
+            } else if ["rTRC","gTRC","bTRC"].contains(key) {
+                guard tag(start)=="para",size>=12,word(start+8)==3<<16 || word(start+8)==4<<16 else { return false }
+                expected = [2.4,1/1.055,0.055/1.055,1/12.92,0.04045]
+                if word(start+8)==4<<16 { expected += [0,0] }
+                offset = 12
+            } else {
+                guard ["desc","cprt","chad","chrm","dmnd","dmdd","tech","vued","view","meas","lumi"].contains(key)
+                else { return false }
+                continue
+            }
+            guard size>=offset+4*expected.count else { return false }
+            for (k,value) in expected.enumerated() {
+                if abs(Double(word(start+offset+4*k))/65536-value)>0.00015 { return false }
+            }
+        }
+        return found.isSuperset(of:["rXYZ","gXYZ","bXYZ","wtpt","rTRC","gTRC","bTRC"])
+    }
+
+    static func checkLocalOriginal(_ input:MainImage) throws {
+        guard !input.precision.needs8BitConfirmation, !input.gainMap, input.depth == 8 else {
+            throw AIError("HIGH_DEPTH","本地工具仅支持 8 位 sRGB，请先另存兼容副本。")
+        }
+        try LocalRaster.budget(LocalRaster.count(input.width,input.height)*24+64*1024*1024)
+        let decoded = try input.decoded()
+        guard decoded.bitsPerComponent == 8, let space = decoded.colorSpace, localSRGB(space)
+        else { throw AIError("UNSUPPORTED","无法确认原片为 sRGB，请先转换到 sRGB。") }
+    }
+
+    // No cache by photo ID. Every call verifies the original and the complete
+    // immutable result, including the resolver's current project membership.
+    private func localInput(_ id:String,_ original:Original,_ raw:Object) throws -> (CGImage,Object) {
+        try Self.checkLocalOriginal(original.input)
+        var edits = raw
+        guard let ref = edits.removeValue(forKey:"localResult") as? Object,
+              ref["originDigest"] as? String == original.sha256,
+              edits["generated"] == nil, edits["psdLayers"] == nil,
+              let resolve = localResolver else { throw LocalRaster.invalid }
+        _ = try LocalResult.validate(ref)
+        let p = try resolve(id,ref)
+        guard ref["width"] as? Int == p.width, ref["height"] as? Int == p.height else { throw LocalRaster.invalid }
+        let n = try LocalRaster.count(p.width,p.height)
+        try LocalRaster.budget(20*n)
+        let bytes = try LocalRaster.encode(width:p.width,height:p.height,channels:4,body:p.rgba)
+        guard hex(SHA256.hash(data:bytes)) == ref["resultDigest"] as? String else { throw LocalRaster.invalid }
+        try Pro.validate(edits)
+        return (try AIGenImage.bitmap(p.rgba,p.width,p.height),edits)
+    }
+
+    private static func analysisImage(_ image:CGImage) throws -> CGImage {
+        let edge = max(image.width,image.height)
+        if edge<=1600 { return image }
+        func side(_ n:Int)->Int { max(1,(n*1600+edge/2)/edge) }
+        guard let small = try bitmap(image,width:side(image.width),height:side(image.height)).makeImage()
+        else { throw LocalRaster.unsupported }
+        return small
+    }
+
+    private func localRender(_ image:CGImage,_ v:Any?,_ edits:Object,_ analysis:PortraitAnalysis?) throws -> CGImage {
+        if try Pro.preservesLayers(v:v,pro:edits) { return image }
+        let bg = try Pro.backgroundAsset(edits).map { try checkedBackground($0).upright() }
+        let outfit = try Pro.outfitAsset(edits).map { try checkedBackground($0,outfit:true).upright() }
+        return try Pro.render(image,v:v,pro:edits,jpeg:false,analysis:analysis,bgImage:bg,outfitImage:outfit)
+    }
+
+    private func localOutput(_ id:String,_ original:Original,_ v:Any?,_ pro:Object,
+                             _ format:Format,_ icc:String,_ bg:RGBColor?,_ watermark:Any?) throws -> CGImage {
+        guard icc == "srgb",format == .png || format == .jpeg else { throw LocalRaster.unsupported }
+        let (source,edits) = try localInput(id,original,pro)
+        if (pro["localResult"] as? Object)?["lockAsset"] != nil {
+            guard try Pro.preservesLayers(v:v,pro:edits) else { throw LocalRaster.unsupported }
+        }
+        let analysis = try Pro.needsPortraitAnalysis(edits) ? PortraitVision.checked(Self.analysisImage(source)):nil
+        var image = try localRender(source,v,edits,analysis)
+        if format == .jpeg && Original.hasTranslucentPixels(image) {
+            guard let bg else { throw Failure("透明图像导出 JPEG 请先选底色，或改用 PNG。") }
+            let pixels = try Raster(image.width,image.height)
+            pixels.context.setBlendMode(.copy)
+            pixels.context.draw(image,in:CGRect(x:0,y:0,width:image.width,height:image.height))
+            pixels.composite(bg)
+            guard let flat = pixels.context.makeImage() else { throw LocalRaster.unsupported }
+            image = flat
+        }
+        try WatermarkRender.validate(watermark)
+        return try WatermarkRender.apply(image,watermark:watermark,asset:watermarkImage(watermark))
+    }
+
+    private func localSource(_ id:String,_ v:[Int],_ pro:Object,_ inherited:Data,
+                             _ check:LocalCheck) throws -> (LocalBase,LocalScene) {
+        try check()
+        _ = try Color(v)
+        let (entry,original) = try verified(id)
+        let source:CGImage, edits:Object
+        if pro["localResult"] != nil {
+            (source,edits) = try localInput(id,original,pro)
+            if (pro["localResult"] as? Object)?["lockAsset"] != nil {
+                guard try Pro.preservesLayers(v:v,pro:edits) else { throw LocalRaster.unsupported }
+            }
+        } else {
+            try Self.checkLocalOriginal(original.input)
+            if let g = try generatedBase(id,pro,verifiedEntry:entry) {
+                let (b,s) = try g.photos.localSource(id,v,g.pro,inherited,check)
+                return (LocalBase(pixels:b.pixels,originDigest:original.sha256,protection:b.protection),s)
+            }
+            edits = pro
+            source = try original.upright(document:original.document(edits))
+        }
+        try Pro.validate(edits)
+        try LocalRaster.budget(LocalRaster.count(source.width,source.height)*36+192*1024*1024)
+        let small = try Self.analysisImage(source)
+        try check()
+        let analysis = try PortraitVision.checked(small)
+        try check()
+        guard let rects = try? AIGenImage.faceBoxes(small) else { throw LocalRaster.analysisFailed }
+        let scene = try Pro.localScene(source,pro:edits,analysis:analysis,detected:rects,inherited:inherited,check:check)
+        try check()
+        let image = try localRender(source,v,edits,analysis)
+        let n = try LocalRaster.count(image.width,image.height)
+        guard scene.automatic.count == n else { throw LocalRaster.unsupported }
+        let data = try AIGenImage.raster(image,image.width,image.height)
+        let hard = try LocalRaster.union(scene.automatic,scene.persistent,check)
+        return (LocalBase(pixels:LocalPixels(width:image.width,height:image.height,rgba:data),
+                          originDigest:original.sha256,protection:hard),scene)
+    }
+
+    func localBase(id:String,v:[Int],pro:Object,task:String) throws -> LocalBase {
+        guard task == "remove" || task == "upscale" else { throw AIError.invalid }
+        guard (pro["localResult"] as? Object)?["lockAsset"] == nil else { throw LocalRaster.unsupported }
+        let (base,scene) = try localSource(id,v,pro,Data(),{})
+        if task == "remove" { return base }
+        guard !scene.persistent.contains(255) else { throw LocalRaster.unsupported }
+        return LocalBase(pixels:base.pixels,originDigest:base.originDigest,protection:Data())
+    }
+
+    func localTargets(id:String,v:[Int],pro:Object) throws -> Object {
+        let (_,s) = try localSource(id,v,pro,Data(),{})
+        return ["faces":s.labels,"persons":s.persons,"background":!s.matte.isEmpty && s.matte.contains(0)]
+    }
+
+    func localFrame(id:String,v:[Int],pro:Object,plan:Object,inherited:Data,check:LocalCheck) throws -> LocalFrame {
+        let lock = (pro["localResult"] as? Object)?["lockAsset"] as? String
+        guard (lock == nil) == inherited.isEmpty else { throw LocalRaster.invalid }
+        let (base,scene) = try localSource(id,v,pro,inherited,check)
+        if let lock {
+            let body = try LocalRaster.encode(width:base.pixels.width,height:base.pixels.height,channels:1,body:inherited)
+            guard inherited.contains(255), LocalResult.sha(body) == lock else { throw LocalRaster.invalid }
+        }
+        return try LocalRaster.frame(base,scene,plan,check)
     }
 }

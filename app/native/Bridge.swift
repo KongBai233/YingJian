@@ -3,6 +3,12 @@ import WebKit
 import UniformTypeIdentifiers
 
 enum Operation: String {
+    case localPlan, localPreview, localCancel, localApply, localFinish, localModelList, localModelImport, localModelRemove
+    var isLocal:Bool { rawValue.hasPrefix("local") }
+    var invalidatesLocal:Bool {
+        changesProject || [.saveProject,.open,.relink,.relinkBackground,.importBackground,
+            .materialBackground,.aiApplyImage,.tetherTrigger].contains(self)
+    }
     case colorPreview, checkColorState, materialLook, materialBackground, materialFinish
     case materialReference, materialDiscardReference, materialAdd, materialRefresh, materialCancel
     case materialList, materialThumbnail, materialUpdate, materialRelocate, materialRelocateRoot, materialRemove
@@ -29,6 +35,17 @@ enum Operation: String {
         case .loadLooks, .saveLooks, .loadMeta, .saveMeta, .preview, .exportOne, .makeCube,
              .analyzePortrait, .previewInpaint, .loadStyles, .saveStyles:
             return nil
+        case .localModelImport:
+            let panel = NSOpenPanel()
+            panel.title = "导入本地模型"
+            panel.message = "可选单个模型文件夹或上一级文件夹。将逐个校验并安装所有通过自检的受信模型。仅本机非商业研究验证，商用许可待核查。"
+            panel.prompt = "校验并安装"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.resolvesAliases = false
+            return panel
         case .materialAdd, .materialRelocateRoot, .materialRelocate:
             let panel = NSOpenPanel()
             let folder = self != .materialRelocate
@@ -100,6 +117,7 @@ final class Service {
     let cubes: Cubes
     let meta: MetaStore
     let projects: ProjectStore
+    let local: LocalCoordinator
     private let home: URL
     private let materials: MaterialStore
     fileprivate let photoQueue = DispatchQueue(label:"local.yingjian.photos",qos:.userInitiated)
@@ -127,18 +145,28 @@ final class Service {
         meta = MetaStore(file: home.appendingPathComponent("meta.json"))
         projects = ProjectStore(directory: home.appendingPathComponent("projects", isDirectory: true),
                                 photos: photos)
+        local = LocalCoordinator(home:home,photos:photos,projects:projects)
         tether = TetherCapture(directory:home.appendingPathComponent("tether", isDirectory:true),
                                photos:photos, projects:projects, transport:transport)
     }
 
     // URLs come only from AppKit. No web-supplied path is used as a file location.
-    func perform(_ op: Operation, data: Object, urls: [URL], selection:UUID? = nil) throws -> Object {
+    func perform(_ op: Operation, data: Object, urls: [URL], selection:UUID? = nil,
+                 localEpoch:UUID? = nil, removalConfirmed:Bool = false) throws -> Object {
+        if op.isLocal {
+            if op != .localCancel && background != nil { return LocalFailure.response(LocalFailure.busy,data:data) }
+            return local.perform(op,data:data,urls:urls,confirmed:removalConfirmed,expected:localEpoch)
+        }
+        if op.invalidatesLocal { local.invalidate() }
         if op.isStudio {
             do { return try studio(op,data,urls,selection) }
             catch { return Studio.failure(error) }
         }
         if op.isAI {
             do {
+                if op == .aiPlanCommand, let text = data["text"] as? String, AIPlanner.localOnly(text) {
+                    throw LocalFailure.error("UNSUPPORTED")
+                }
                 if op == .aiPreviewMask { return try previewMask(data) }
                 return try ai.perform(op.rawValue,data:data,urls:urls)
             }
@@ -292,6 +320,9 @@ final class Service {
     private var colorRunning = false
     private var colorRevision = UUID()
     private var studioEpoch = UUID()
+    private var localSession = UUID()
+    private var localPanel = false
+    private let localControl = DispatchQueue(label:"local.yingjian.local-control",qos:.userInitiated)
     private let scanControl = DispatchQueue(label:"local.yingjian.scan-control",qos:.userInitiated)
     private var preview:ImagePreview?
     private var maskWork:DispatchWorkItem?
@@ -310,6 +341,7 @@ final class Service {
     /// Ask the page to pause work, auto-save and finish its in-flight item.
     /// Resolves true only when window.yjFlush() explicitly resolves to boolean true.
     func flushPage(_ view: WKWebView, done: @escaping (Bool) -> Void) {
+        service.local.invalidate()
         invalidateImages()
         invalidateStudio()
         view.callAsyncJavaScript(
@@ -356,6 +388,17 @@ final class Service {
         decisionHandler(ownPage && action.navigationType == .other ? .allow : .cancel)
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        invalidateLocalSession()
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        invalidateLocalSession()
+    }
+    private func invalidateLocalSession() {
+        localSession = UUID()
+        service.local.invalidate(endSession:true)
+    }
+
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         completionHandler(nil)
@@ -371,8 +414,20 @@ final class Service {
                                 "problem": (error as Any?) ?? NSNull()]
             view.callAsyncJavaScript("window.yjReply(rid,payload,problem)", arguments: args, in: nil, in: .page)
         }
-        guard let key = request["op"] as? String, let op = Operation(rawValue: key),
-              let data = request["data"] as? Object else { reply(nil, "请求无效。"); return }
+        guard let key = request["op"] as? String, let op = Operation(rawValue:key) else { reply(nil,"请求无效。"); return }
+        if op.isLocal {
+            guard !id.isEmpty, Set(request.keys) == ["id","op","data"], let data = request["data"] as? Object else {
+                reply(LocalFailure.response(AIError.invalid,data:request["data"] as? Object ?? [:]),nil); return
+            }
+            handleLocal(op,data:data,window:view.window) { reply($0,nil) }
+            return
+        }
+        guard let data = request["data"] as? Object else { reply(nil,"请求无效。"); return }
+        if op.invalidatesLocal { service.local.invalidate() }
+        if op == .preview { service.local.observePreview(data) }
+        if op == .aiGenerateImage && (data["pro"] as? Object)?["localResult"] != nil {
+            reply(AIError.payload(LocalFailure.error("UNSUPPORTED")),nil); return
+        }
 
         if op.isStudio {
             guard Set(request.keys) == ["id","op","data"] else { reply(Studio.failure(AIError.invalid),nil); return }
@@ -381,6 +436,9 @@ final class Service {
         }
         if op.isAI {
             guard Set(request.keys) == ["id","op","data"] else { reply(AIError.payload(AIError.invalid),nil); return }
+            if op == .aiPlanCommand,let text = data["text"] as? String,AIPlanner.localOnly(text) {
+                reply(AIError.payload(LocalFailure.error("UNSUPPORTED")),nil); return
+            }
             handleAI(op,data:data,window:view.window) { reply($0,nil) }
             return
         }
@@ -583,6 +641,7 @@ extension Service {
               let flag = try? EditInput.flag(data["confirmPreview8bit"]),
               let input = data["input"] as? Object else { throw AIError.invalid }
         let binding = try ImageBinding(data)
+        guard pro["localResult"] == nil else { throw LocalFailure.error("UNSUPPORTED") }
         let draft = try AIGenCodec.validateMask(input)
         let old = try origin(binding)
         let base:CGImage
@@ -694,6 +753,7 @@ private extension Service {
     func imageWork(_ op:Operation, data:Object, ticket:AITransport.Ticket,
                    reference:ImageReference?, photoQueue:DispatchQueue,
                    confirm:(Object) throws -> Bool) throws -> (Object,ImagePreview?) {
+        guard (data["pro"] as? Object)?["localResult"] == nil else { throw LocalFailure.error("UNSUPPORTED") }
         try ai.checkImage(ticket)
         let test = op == .aiTestImage
         guard let request = data["requestId"] as? String else { throw AIError.invalid }
@@ -1353,5 +1413,82 @@ private extension Bridge {
             guard response == .OK, panel.urls.count == 1 else { finish(["cancelled":true]); return }
             start(panel.urls)
         }
+    }
+}
+
+private extension Bridge {
+    func handleLocal(_ op:Operation, data:Object, window:NSWindow?, reply:@escaping(Object)->Void) {
+        let session = localSession, token = service.local.epoch
+        let panel = op == .localModelImport || op == .localModelRemove
+        if panel {
+            if op == .localModelImport ? !LocalCoordinator.validImport(data) : (try? LocalCoordinator.modelID(data)) == nil {
+                reply(LocalFailure.response(AIError.invalid)); return
+            }
+            guard !localPanel, !service.local.busy, window != nil, window?.attachedSheet == nil else {
+                reply(LocalFailure.response(LocalFailure.busy,data:data)); return
+            }
+            localPanel = true
+        } else if localPanel && op != .localCancel {
+            reply(LocalFailure.response(LocalFailure.busy,data:data)); return
+        }
+        pending += 1
+        func finish(_ value:Object) {
+            if panel { localPanel = false }
+            pending -= 1
+            if session == localSession {
+                if (value["details"] != nil || op == .localPlan) && service.local.epoch != token {
+                    reply(LocalFailure.response(AIError.stale,data:data))
+                } else if (op == .localPreview || op == .localApply || (op == .localPlan && value["status"] as? String == "ready")), value["ok"] as? Bool == true,
+                   !service.local.current(value) { reply(LocalFailure.response(AIError.stale,data:data)) }
+                else { reply(value) }
+            }
+            if pending == 0 { onIdle?() }
+        }
+        func start(_ urls:[URL]) {
+            guard localSession == session else { finish(LocalFailure.response(AIError.stale,data:data)); return }
+            let lane = op == .localCancel ? localControl : queue
+            lane.async(execute:DispatchWorkItem { [service] in
+                let result:Object
+                do { result = try service.perform(op,data:data,urls:urls,localEpoch:token,removalConfirmed:op == .localModelRemove) }
+                catch { result = LocalFailure.response(error,data:data) }
+                DispatchQueue.main.async { finish(result) }
+            })
+        }
+        let cancelled:Object = ["ok":true,"cancelled":true]
+        if op == .localModelImport, let window, let open = op.panel() as? NSOpenPanel {
+            open.beginSheetModal(for:window) { answer in
+                guard answer == .OK, open.urls.count == 1 else { finish(cancelled); return }
+                start(open.urls)
+            }
+        } else if op == .localModelRemove, let window, let name = try? LocalCoordinator.modelID(data) {
+            let alert = Bridge.localRemoveAlert(modelID:name,repair:Bridge.isRepair(data))
+            alert.beginSheetModal(for:window) { response in
+                guard response == .alertSecondButtonReturn else { finish(cancelled); return }
+                start([])
+            }
+        } else if panel { finish(cancelled) }
+        else { start([]) }
+    }
+}
+
+extension Bridge {
+    /// True only for the exact JSON boolean true. 1, "true", false and other types never count.
+    nonisolated static func isRepair(_ data:Object) -> Bool {
+        guard let flag = data["repair"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return flag.boolValue
+    }
+
+    /// Cancel is first and the Return default. Only the second button removes. The text never shows paths.
+    @MainActor static func localRemoveAlert(modelID:String,repair:Bool) -> NSAlert {
+        let names = ["migan-512-fp16":"MI-GAN-512 FP16","espcn-3x-fp16":"ESPCN 3× FP16"]
+        let alert = NSAlert()
+        alert.messageText = "卸载『\(names[modelID] ?? "本地模型")』1.0.0？"
+        alert.informativeText = "将移除影简管理的模型副本和专用缓存。原模型文件夹、照片和已保存的处理结果都会保留。"
+            + (repair ? "卸载后将请你选择文件夹重新导入。" : "")
+        alert.addButton(withTitle:"取消").keyEquivalent = "\r"
+        let remove = alert.addButton(withTitle:"卸载")
+        remove.keyEquivalent = ""
+        remove.hasDestructiveAction = true
+        return alert
     }
 }

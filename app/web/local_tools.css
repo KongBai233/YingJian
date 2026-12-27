@@ -1,0 +1,97 @@
+.yj-local { display:grid; gap:9px; min-width:0; }
+.yj-local h2,.yj-local h3,.yj-local p { margin:0; }
+.yj-local .tiny,.yj-local-dialog .tiny { color:var(--dim); overflow-wrap:anywhere; }
+.yj-local-header { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+.yj-local-heading { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 7px; min-width:0; }
+.yj-local-badge { color:#9ee5bb; font-size:11.5px; font-weight:600; }
+.yj-local-options,.yj-local-tools,.yj-local-actions,.yj-local-card { display:grid; gap:6px; }
+.yj-local-options[aria-label="本地AI 工具"],.yj-local-tools { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.yj-local-options[aria-label="倍率"] { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.yj-local [aria-checked="true"],.yj-local [aria-pressed="true"] { border-color:#b49af1; background:#392b56; color:#faf5ff; }
+.yj-local [aria-disabled="true"] { opacity:.6; cursor:not-allowed; }
+.yj-local button { white-space:normal; min-width:0; text-align:center; }
+.yj-local-range { display:grid; gap:3px; }
+.yj-local-range input,.yj-local progress { width:100%; }
+.yj-local-card { background:var(--panel2); border:1px solid var(--line); border-radius:10px; padding:9px; margin-bottom:6px; }
+.yj-local-error { display:grid; gap:6px; }
+.yj-local-actions { position:sticky; bottom:0; z-index:1; border-top:1px solid var(--line); padding:8px 0 12px; background:var(--panel); }
+.yj-local button:focus-visible,.yj-local-dialog :is(button,canvas):focus-visible,.yj-local-surface:focus-visible {
+  outline:2px solid #c9adff; outline-offset:1px;
+}
+#photo .yj-local-surface { z-index:3; cursor:crosshair; touch-action:none; }
+#photo .yj-local-compare { position:absolute; inset:0; pointer-events:none;
+  background:repeating-conic-gradient(#2a2a32 0% 25%,#202027 0% 50%) 50%/16px 16px; }
+#photo:has(.yj-local-compare:not([hidden])) :is(#line,#labels) { z-index:4; }
+.yj-local-dialog { width:min(960px,94vw); height:min(720px,88vh); max-width:none; max-height:none; overflow:hidden; padding:14px; }
+.yj-local-dialog[open] { display:flex; flex-direction:column; }
+.yj-local-dialog header { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px; }
+.yj-local-dialog h2,.yj-local-dialog h3,.yj-local-dialog p { margin:0; }
+.yj-local-dialog-body { overflow:auto; display:grid; align-content:start; gap:7px; min-height:0; }
+.yj-local-region-body { flex:1; min-height:0; display:flex; flex-direction:column; gap:8px; }
+.yj-local-region-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; flex:1; min-height:0; }
+.yj-local-region-cell { overflow:hidden; background:#14141b; padding:3px; }
+.yj-local-region-cell canvas { display:block; cursor:grab; image-rendering:pixelated; touch-action:none; }
+.yj-local-region-nav { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.yj-local-region-nav img { width:84px; max-height:64px; object-fit:contain; cursor:crosshair; }
+.yj-local-result-row { margin-top:8px; padding:8px; border:1px solid var(--line); border-radius:8px; overflow-wrap:anywhere; }
+#photo.local-result-damaged #base { visibility:hidden !important; }
+#photo.local-result-damaged #effect { visibility:hidden !important; }
+#photo.local-result-damaged::after {
+  content:"这一步的本地结果文件损坏，无法显示。可回到之前的步骤继续编辑。";
+  position:absolute; inset:0; display:grid; place-items:center; padding:24px; text-align:center;
+  background:#15151b; color:#ffcf8f; z-index:7;
+}
+
+.yj-local-intro { display:grid; gap:3px; min-width:0; overflow-wrap:anywhere; }
+.yj-local-intro strong { font-size:12px; }
+.yj-local .tiny,.yj-local-dialog .tiny { font-size:11.5px; }
+.yj-local button,.yj-local-dialog button { min-height:32px; font-size:12px; overflow-wrap:anywhere; }
+.yj-local-dialog button { white-space:normal; }
+.yj-local-selected { margin-inline-start:6px; color:var(--text); font-size:11.5px; }
+.yj-local-option-reason { grid-column:1/-1; }
+.yj-local-confirm { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.yj-local-model-grid { display:grid; gap:7px; container-type:inline-size; }
+.yj-local-dialog-body { container-type:inline-size; }
+.yj-local-dialog-body > *,.yj-local-model-grid > * { min-width:0; overflow-wrap:anywhere; }
+.yj-local-dialog progress { width:100%; }
+@container (min-width:860px) {
+  .yj-local-model-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (pointer:coarse) {
+  .yj-local button,.yj-local-dialog button { min-height:44px; }
+}
+
+/* The panel owns scrolling. The footer covers the full visible width. */
+#panel:has(.yj-local-actions) {
+  padding-bottom:0;
+  scroll-padding-bottom:88px;
+  position:relative;
+}
+.yj-local:has(.yj-local-actions) {
+  min-height:100%;
+  display:flex;
+  flex-direction:column;
+}
+.yj-local-actions {
+  margin:auto -16px 0;
+  padding:8px 16px 12px;
+  flex:none;
+}
+.yj-local-actions p:empty { display:none; }
+.yj-local-options[aria-label="范围"],.yj-local-options[aria-label="暗部策略"],
+.yj-local-options[aria-label="强度档位"],.yj-local-options[aria-label="模式"] {
+  grid-template-columns:repeat(2,minmax(0,1fr));
+}
+.yj-local-options[aria-label="强度档位"] { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.yj-local-check { display:flex; align-items:center; gap:6px; min-height:32px; }
+.yj-local-check input { flex:none; }
+.yj-local-diagnosis { border-color:#916849; }
+.yj-local-diagnosis ul { margin:0; padding-left:18px; }
+.yj-auto-faces { position:absolute; inset:0; pointer-events:none; z-index:3; }
+.yj-auto-faces span { position:absolute; border:2px dashed #ffcf8f; box-shadow:0 0 0 1px #201401; }
+#photo:has(.yj-auto-faces:not([hidden])) :is(#line,#labels) { z-index:4; }
+#photo .yj-instruction-compare img { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+@media (max-width:980px) {
+  .yj-local-confirm { grid-template-columns:1fr; }
+  #panel:has(.yj-local-confirm) { scroll-padding-bottom:116px; }
+}

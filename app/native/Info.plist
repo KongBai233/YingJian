@@ -5,19 +5,19 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>影简-Stage7B2</string>
+	<string>影简-Stage8B3</string>
 	<key>CFBundleExecutable</key>
 	<string>YingJian</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.yingjian.editor.stage7b2</string>
+	<string>local.yingjian.editor.stage8b3</string>
 	<key>CFBundleName</key>
-	<string>影简-Stage7B2</string>
+	<string>影简-Stage8B3</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.7.1</string>
+	<string>0.8.2</string>
 	<key>CFBundleVersion</key>
-	<string>14</string>
+	<string>17</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>

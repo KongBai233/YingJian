@@ -109,6 +109,9 @@
     }).disabled = locked;
     if (!m.enabled) {
       card.append(note('扩展区为镜像反射或纯色填充，不生成新画面；原区像素逐字节锁定。'));
+      const local=btn('expand-go-local','前往本地AI',()=>{});
+      local.dataset.act='mode';local.dataset.m='local';
+      card.append(note('需要在本机消除选区或放大当前画面，可使用本地AI。'),local);
       return;
     }
     const dirRow = group();
@@ -696,6 +699,13 @@
   }
 
   function mount(ctx) {
+    if (ctx.state?.pro?.localResult?.lockAsset) {
+      leave();
+      const {el,note}=U();
+      ctx.panel.replaceChildren(el('h2','','扩图与换装选区'),
+        note('这一步含持久保护区，暂不能扩图或编辑换装选区。可撤销到这一步之前，或在本地处理继续编辑。',true));
+      return;
+    }
     const previous = active;
     if (previous) {
       U().stop(previous);

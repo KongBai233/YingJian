@@ -308,6 +308,9 @@ final class AITransport {
         let test = op == "aiTestConnection"
         let request = try id(data,"requestId")
         let raw = try input(data,test:test)
+        guard test || (raw["text"] as? String).map(AIPlanner.localOnly) == false else {
+            throw AIError("UNSAFE_INPUT","这条指令只能在本机解析和处理。")
+        }
         var attempts:[Object] = []
         var saved = true
         var final:Object = [:]

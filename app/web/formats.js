@@ -66,7 +66,7 @@
     const decode = decodeOf(o.decode, format);
     return {
       format, formatLabel: FORMAT_LABEL[format] || '', declared: !!declared,
-      bitDepth, highPrecision: o.highPrecision === true, space, decode, size: o.width && o.height ? `${o.width} × ${o.height}` : '',
+      bitDepth, highPrecision: o.highPrecision === true, legacyWide: o.legacyWide === true || o.precision === 'legacyWide', space, decode, size: o.width && o.height ? `${o.width} × ${o.height}` : '',
       inferred: !declared && !!format,
     };
   }
@@ -170,6 +170,13 @@
     return { kind: k, icc: target, notes, needAck8: down.length > 0, blockRaw: rawPreview.length > 0, down, up, rawPreview, narrow, hasHP: items.some(i => i.meta && i.meta.highPrecision) };
   }
 
+  function localExportIssue(kind, icc) {
+    if (kind==='psd') return '含本地处理结果，暂不支持 PSD。请选 PNG 或 JPEG。';
+    if (kind==='tiff16') return '本地处理结果为 8 位，暂不提供 TIFF 16 位。请选 PNG 或 JPEG。';
+    if (!['png','jpeg'].includes(kind) || (icc && icc!=='srgb')) return '含本地处理结果时，仅支持 sRGB PNG 或 JPEG。';
+    return '';
+  }
+
   function psdNeedsFlatten(photo, step) {
     if (photo.meta?.format !== 'psd') return false;
     const {v,pro={}}=step;
@@ -243,7 +250,7 @@
 
   window.YJFormats = {
     meta, chip, tag, rows, limits, isRawPreview, spaceText, depthText,
-    KINDS, ICC_TARGETS, kindOf, exportPlan, needs8BitConfirmation, errorText, DECODE_TEXT, psdNeedsFlatten, naming, exportExample, outputFields,
+    KINDS, ICC_TARGETS, kindOf, exportPlan, needs8BitConfirmation, errorText, DECODE_TEXT, psdNeedsFlatten, localExportIssue, naming, exportExample, outputFields,
     importHint: '支持 JPEG、PNG、HEIC、单页 RGB TIFF（含 16 位）、RAW 和 8 位 RGB PSD',
   };
 })();

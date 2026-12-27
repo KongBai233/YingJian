@@ -49,6 +49,13 @@
 
   function mount(ctx) {
     activeMount?.leave?.();
+    if (ctx.state?.pro?.localResult) {
+      const back=button('前往本地AI',()=>{});
+      back.dataset.act='mode';back.dataset.m='local';
+      ctx.panel.replaceChildren(el('h2',null,'生成式修图'),
+        note('当前照片含本地处理结果。可撤销本地处理，或导出后作为新照片打开，再使用生成式修图。',true),back);
+      return;
+    }
     let alive = true;
     let run = null;
     let preview = null;

@@ -4,6 +4,12 @@ import ImageIO
 
 /// Fixed-layout photo pages. Only the caller owns source authorization and publication.
 enum PrintPDF {
+    static func checkSource(_ item:Object) throws {
+        if (item["pro"] as? Object)?["localResult"] != nil {
+            throw Failure("本地结果暂不支持印刷 PDF，请导出 sRGB PNG 或 JPEG。")
+        }
+    }
+
     private static let mm = 72.0 / 25.4
     private static let pdfLimit = 512 * 1024 * 1024
     private static let tooLarge = Failure("印刷 PDF 超过 512 MiB，请拆批导出。")

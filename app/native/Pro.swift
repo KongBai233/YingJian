@@ -716,3 +716,130 @@ extension Raster {
         return top + (bottom-top)*fy
     }
 }
+
+struct LocalScene {
+    let automatic,persistent:Data
+    let boxes:[[Int]]
+    let labels:[String]
+    let persons:[String]
+    let matte:Data
+    let owners:Data
+    let faceTargets:[String:[Int]]
+}
+
+extension Pro {
+    // Transform half-open edges exactly once, using the forward equivalent
+    // of Raster.transform's integer permutation. No interpolation of locks.
+    static func localScene(_ source:CGImage,pro:Object,analysis:PortraitAnalysis,detected:[CGRect],
+                           inherited:Data,check:LocalCheck) throws -> LocalScene {
+        let settings = try Adjustments(pro), frame = settings.frame
+        let w = source.width, h = source.height, n = try LocalRaster.count(w,h)
+        let tw = frame.turn%2 == 0 ? w:h, th = frame.turn%2 == 0 ? h:w
+        let rect = [frame.x*Double(tw),frame.y*Double(th),frame.w*Double(tw),frame.h*Double(th)]
+        guard !frame.warp,rect.allSatisfy({ abs($0.rounded()-$0)<1e-9 }) else { throw LocalRaster.unsupported }
+        let r = rect.map { Int($0.rounded()) }, ow = r[2], oh = r[3]
+        guard ow>0, oh>0, r[0]+ow<=tw, r[1]+oh<=th else { throw LocalRaster.unsupported }
+        if !inherited.isEmpty { try LocalRaster.validate(inherited,n,1,check:check) }
+        let canvas = try Raster(w,h)
+        let locks = try settings.local?.localLocks(canvas,analysis:analysis)
+        let manual = settings.local?.portrait.people.filter { $0.manual && $0.enabled } ?? []
+        func box(_ b:CGRect)->[Int]? {
+            let x = max(0,Int(floor(b.minX*Double(w)))), y = max(0,Int(floor(b.minY*Double(h))))
+            let u = min(w,Int(ceil(b.maxX*Double(w)))), v = min(h,Int(ceil(b.maxY*Double(h))))
+            guard u>x,v>y else { return nil }
+            var a:Int, t:Int, c:Int, d:Int
+            switch frame.turn {
+            case 0: (a,t,c,d) = (x,y,u,v)
+            case 1: (a,t,c,d) = (h-v,x,h-y,u)
+            case 2: (a,t,c,d) = (w-u,h-v,w-x,h-y)
+            default: (a,t,c,d) = (y,w-u,v,w-x)
+            }
+            if frame.flipX { (a,c) = (tw-c,tw-a) }
+            if frame.flipY { (t,d) = (th-d,th-t) }
+            a = max(0,a-r[0]); t = max(0,t-r[1])
+            c = min(ow,c-r[0]); d = min(oh,d-r[1])
+            return a<c && t<d ? [a,t,c-a,d-t]:nil
+        }
+        let all = detected + analysis.faces.map(\.box) + (locks?.2 ?? [])
+        let boxes = all.compactMap(box)
+        var automatic = Data(count:ow*oh), persistent = Data(count:ow*oh)
+        for b in boxes { try LocalRaster.fill(&automatic,ow,b,check) }
+        for b in (locks?.1 ?? []).compactMap(box) { try LocalRaster.fill(&persistent,ow,b,check) }
+        var people = analysis.faces.map { ($0.label,$0.box) }
+        for person in manual { if let b = person.box { people.append((person.label,b)) } }
+        var labels = [String](), faceTargets = [String:[Int]]()
+        for (label,b) in people where labels.count<32 {
+            if let bounds = box(b) { labels.append(label); faceTargets[label] = bounds }
+        }
+        // A single Vision matte is not an instance mask. Only assign an
+        // isolated connected component with one unambiguous face anchor.
+        let plane = analysis.personMask
+        var ids = [UInt8]()
+        if let m = plane {
+            let mw = m.width, mh = m.height
+            ids = [UInt8](repeating:0,count:mw*mh)
+            var seeds = [Int:[String]]()
+            for (key,b) in people {
+                let x = Int(b.midX*Double(mw)), y = Int(b.midY*Double(mh))
+                if x>=0,y>=0,x<mw,y<mh { seeds[y*mw+x,default:[]].append(key) }
+            }
+            for start in seeds.keys where m.bytes[start]>=192 && ids[start]==0 {
+                var queue = [start], cursor = 0, hits = [String]()
+                ids[start] = 255
+                while cursor<queue.count {
+                    if cursor%8192 == 0 { try check() }
+                    let i = queue[cursor]; cursor += 1
+                    if let keys = seeds[i] { hits += keys }
+                    for j in [i-1,i+1,i-mw,i+mw] where j>=0 && j<ids.count && abs(i%mw-j%mw)<=1 &&
+                        ids[j]==0 && m.bytes[j]>=128 {
+                        if abs(i-j)==1 && i/mw != j/mw && mw>1 { continue }
+                        ids[j] = 255; queue.append(j)
+                    }
+                }
+                let keys = hits.filter { !$0.hasPrefix("m") }
+                let hand = hits.filter { $0.hasPrefix("m") }
+                if keys.count<=1, hand.count<=1, let name = (keys.first ?? hand.first),
+                   let id = labels.firstIndex(of:name) {
+                    for i in queue { ids[i] = UInt8(id+1) }
+                }
+            }
+        }
+        var matte = Data(count:plane == nil ? 0:ow*oh), owners = matte
+        var present = Set<UInt8>(), hasSubject = false
+        for y in 0..<oh {
+            if y%16 == 0 { try check() }
+            let v = frame.flipY ? th-1-r[1]-y:r[1]+y
+            for x in 0..<ow {
+                let u = frame.flipX ? tw-1-r[0]-x:r[0]+x
+                let i:Int, j = y*ow+x
+                switch frame.turn {
+                case 0: i = v*w+u
+                case 1: i = (h-1-u)*w+v
+                case 2: i = (h-1-v)*w+w-1-u
+                default: i = u*w+w-1-v
+                }
+                if (!inherited.isEmpty && inherited[inherited.startIndex+i]>0) || (locks?.0?.bytes[i] ?? 0)>0 { persistent[j] = 255 }
+                if let m = plane {
+                    let a = m.value(i%w,i/w,w,h)
+                    matte[j] = a
+                    if a>=192 {
+                        hasSubject = true
+                        let mx = (2*(i%w)+1)*m.width/(2*w), my = (2*(i/w)+1)*m.height/(2*h)
+                        let id = ids[my*m.width+mx]
+                        if id>0 && id<255 { owners[j] = id; present.insert(id) }
+                    }
+                }
+            }
+        }
+        var persons = labels.enumerated().compactMap { present.contains(UInt8($0.offset+1)) ? $0.element:nil }
+        // A manual label overlapping the same detected subject may use that
+        // proven component. An unrelated manual box never grants body access.
+        for person in manual {
+            guard let b = faceTargets[person.label], !persons.contains(person.label) else { continue }
+            let i = (b[1]+b[3]/2)*ow+b[0]+b[2]/2
+            if !owners.isEmpty, owners[i]>0, person.box != nil { persons.append(person.label) }
+        }
+        return LocalScene(automatic:automatic,persistent:persistent,boxes:boxes,labels:labels,persons:persons,
+                          matte:hasSubject ? matte:Data(),owners:owners,faceTargets:faceTargets)
+    }
+}

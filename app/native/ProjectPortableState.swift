@@ -16,7 +16,9 @@ enum ProjectStatePrivacy {
         "transferhandle", "transporthandle", "filehandle", "sourcehandle",
         "directory", "directoryauthorization", "destinationfolder", "folder",
         "printpreview", "printoutput", "printpath", "printdirectory", "printfile",
-        "pdfpath", "temporarypreview", "preview", "previewcache"
+        "pdfpath", "temporarypreview", "preview", "previewcache",
+        "diagnostics", "diagnostic", "faceboxes", "automaticfaces", "planid", "refineid",
+        "priorplanid", "keeprules", "persistentmask", "localpreview", "localticket"
     ]
     private static let aiKeys: Set<String> = [
         "ai", "aiconfig", "aiprofile", "aiprofiles", "airouting", "aiusage", "aiauthorization",
@@ -116,6 +118,111 @@ enum ProjectStatePrivacy {
             state[key] = try editingSteps(value, depth: 0, backgrounds: &backgrounds)
         }
         return state
+    }
+
+    struct ResultUse {
+        let photoID: String
+        let location: String
+        let reference: Object
+        let assets: [String: ResultRaster.Info]
+    }
+
+    // Validate the raw tree before any filter can erase a forbidden reference or field.
+    static func results(in state: Object, fingerprints: [String: String]) throws -> [ResultUse] {
+        let invalid = ResultReference.invalid
+        var found = [ResultUse]()
+        typealias Field = String?
+        let ownerPaths: [[Field]] = [["photos", nil], ["batches", nil, "entries", nil], ["jobs", nil, "rows", nil]]
+        let stepPaths: [[Field]] = [
+            ["photos", nil, "log", nil], ["photos", nil, "versions", nil, "step"],
+            ["batches", nil, "entries", nil, "before"], ["batches", nil, "entries", nil, "after"],
+            ["jobs", nil, "rows", nil, "before"], ["jobs", nil, "rows", nil, "item"]
+        ]
+        func walk(_ value: Any, at path: [Field], owner: String?, location: String) throws {
+            guard path.count <= 48 else { throw Failure("工程记录嵌套过深，无法保存或恢复。") }
+            if let object = value as? Object {
+                let id = ownerPaths.contains(path) ? object["id"] as? String : owner
+                for (key, child) in object {
+                    if ResultReference.isReferenceKey(key) { throw invalid }
+                    if key == "pro", var pro = child as? Object,
+                       let ref = pro.removeValue(forKey: "localResult") {
+                        guard stepPaths.contains(path), let id, let origin = fingerprints[id],
+                              let v = object["v"] as? [Any], v.count == 10,
+                              v.allSatisfy({ ResultRaster.integer($0).map { (-100...100).contains($0) } == true }),
+                              let reference = ref as? Object,
+                              Set(pro.keys).isSubset(of: editKeys.union(["lut", "generated", "psdLayers"]))
+                        else { throw invalid }
+                        let assets = try ResultReference.check(reference, origin: origin)
+                        if reference["lockAsset"] != nil {
+                            // Legacy colour, geometry and scene effects cannot safely render over a
+                            // baked lock. Adding explicit protection marks alone does not repaint.
+                            guard v.allSatisfy({ ResultRaster.integer($0) == 0 }),
+                                  object["layer"] == nil || object["layer"] is NSNull,
+                                  Set(pro.keys).isSubset(of: ["protect"]) else { throw invalid }
+                        }
+                        found.append(ResultUse(photoID: id, location: location, reference: reference, assets: assets))
+                        try walk(pro, at: path + [key], owner: id, location: location)
+                    } else {
+                        let description: String
+                        switch key {
+                        case "log": description = "历史"
+                        case "versions": description = "版本"
+                        case "batches": description = "批次"
+                        case "jobs": description = "任务"
+                        case "photos": description = ""
+                        default: description = location
+                        }
+                        try walk(child, at: path + [key], owner: id, location: description)
+                    }
+                }
+            } else if let list = value as? [Any], !(value is [NSNumber]) {
+                for (index, child) in list.enumerated() {
+                    let description = location.isEmpty ? "" : "\(location)第 \(index + 1) 项"
+                    try walk(child, at: path + [nil], owner: owner, location: description)
+                }
+            }
+        }
+        try walk(state, at: [], owner: nil, location: "")
+        return found
+    }
+
+    static func lockTransitions(in state: Object) -> [(Object, Object?)] {
+        func reference(_ step: Object) -> Object? {
+            (step["pro"] as? Object)?["localResult"] as? Object
+        }
+        func transition(_ first: Object, _ second: Object) -> (Object, Object?)? {
+            guard let old = reference(first), old["lockAsset"] != nil else { return nil }
+            return (old, reference(second))
+        }
+        var transitions = [(Object, Object?)]()
+        for photo in state["photos"] as? [Object] ?? [] {
+            let log = photo["log"] as? [Object] ?? []
+            transitions.append(contentsOf: zip(log, log.dropFirst()).compactMap(transition))
+        }
+        for batch in state["batches"] as? [Object] ?? [] {
+            for row in batch["entries"] as? [Object] ?? [] {
+                if let before = row["before"] as? Object, let after = row["after"] as? Object,
+                   let pair = transition(before, after) { transitions.append(pair) }
+            }
+        }
+        for job in state["jobs"] as? [Object] ?? [] where job["kind"] as? String == "sync" {
+            for row in job["rows"] as? [Object] ?? [] {
+                if let before = row["before"] as? Object, let after = row["item"] as? Object,
+                   let pair = transition(before, after) { transitions.append(pair) }
+            }
+        }
+        return transitions
+    }
+
+    // Canonical form of a step's pro, as it would be stored, for comparing a renderer-supplied
+    // value with the saved one without trusting transient or private fields.
+    static func canonicalPro(_ pro: Object) throws -> Data {
+        var references = [String: BackgroundAssetRef]()
+        let clean = try withoutAI(["pro": pro], depth: 0)
+        guard let step = try editingSteps(clean, depth: 0, backgrounds: &references) as? Object,
+              let result = step["pro"] as? Object, JSONSerialization.isValidJSONObject(result)
+        else { throw AIError.invalid }
+        return try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
     }
 
     static func checkColor(_ input: Object) throws {
@@ -218,7 +325,10 @@ enum ProjectStatePrivacy {
                         continue
                     }
                     guard let val = pro[key] else { continue }
-                    if key == "generated" {
+                    if key == "localResult" {
+                        // Already validated against the closed schema by `results(in:)`.
+                        pro[key] = val
+                    } else if key == "generated" {
                         // The validator receives the original object, including any unexpected fields.
                         if let asset = try AIGenImage.asset(val) {
                             try registerBackground(asset, into: &backgrounds)
@@ -404,9 +514,9 @@ enum ProjectStatePrivacy {
         if let object = value as? Object {
             var result: Object = [:]
             for (key, child) in object where !privateField(key) {
-                if key == "generated" {
-                    // Its closed schema already excludes local and transient data.
-                    if field == "pro", (try? AIGenImage.asset(child)) != nil { result[key] = child }
+                if key == "localResult" || key == "generated" {
+                    // A ProjectDocument validates the closed schema before projecting it.
+                    if field == "pro" { result[key] = child }
                 } else {
                     result[key] = portableValue(child, depth: depth + 1, field: key)
                 }
@@ -429,6 +539,10 @@ enum ProjectStatePrivacy {
                 guard !aiKeys.contains(normalized), !materialField(normalized) else { continue }
                 if key == "layer" || key == "lut" || (key == "tables" && depth == 0) {
                     // These closed objects were validated before filtering.
+                    result[key] = child
+                    continue
+                }
+                if key == "localResult", field == "pro" {
                     result[key] = child
                     continue
                 }

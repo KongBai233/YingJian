@@ -255,7 +255,7 @@ final class ExportJobs {
         // Apply the JPEG transparency rule before returning any earlier, implicitly white result.
         let checkedRender: Rendered?
         do {
-            let needsCheck = format == .jpeg && bgColor == nil &&
+            let needsCheck = (item["pro"] as? Object)?["localResult"] != nil || format == .jpeg && bgColor == nil &&
                 (requireBg || Pro.isCutoutTransparent(item["pro"]))
             checkedRender = needsCheck ? try render() : nil
         } catch {

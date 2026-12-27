@@ -45,6 +45,11 @@ enum PortraitVision {
     /// Degrades safely: no faces or empty segmentation → empty faces / nil mask.
     @discardableResult
     static func analyze(_ image: CGImage) -> PortraitAnalysis {
+        (try? checked(image)) ?? PortraitAnalysis(faces:[],personMask:nil,personBox:nil,hasAlpha:detectAlpha(image))
+    }
+
+    // The local protection path must distinguish a failed request from zero hits.
+    static func checked(_ image:CGImage) throws -> PortraitAnalysis {
         let w = image.width, h = image.height
         let faceRequest = VNDetectFaceLandmarksRequest()
         let segRequest = VNGeneratePersonSegmentationRequest()
@@ -57,15 +62,16 @@ enum PortraitVision {
         do {
             let handler = VNImageRequestHandler(cgImage: image, options: [:])
             try handler.perform([faceRequest, segRequest])
-            let observations = faceRequest.results ?? []
+            guard let observations = faceRequest.results, observations.allSatisfy({
+                let b = $0.boundingBox
+                return b.width>0 && b.height>0 && [b.minX,b.minY,b.maxX,b.maxY].allSatisfy { $0.isFinite && abs($0)<=2 }
+            }) else { throw LocalRaster.analysisFailed }
             faces = Self.buildFaces(observations, width: w, height: h)
             if let obs = segRequest.results?.first {
                 (mask, box) = Self.readMask(obs, width: w, height: h)
             }
         } catch {
-            faces = []
-            mask = nil
-            box = nil
+            throw LocalRaster.analysisFailed
         }
         return PortraitAnalysis(faces: faces, personMask: mask,
                                 personBox: box, hasAlpha: detectAlpha(image))

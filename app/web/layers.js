@@ -510,6 +510,15 @@
     root.append(s.backgroundInfo);
     backgroundChanged();
     if (s.local.tab==='cutout') cutoutPanel(root,s);else { psdSource(root,s);showLayers(root,s); }
+    const local=s.pro.localResult, localLabel=window.LocalTools?.labelFor(local);
+    if (localLabel) {
+      const result=el('details','yj-local-result-row');
+      const label=window.LocalTools.taskLabel(window.LocalTools.resultTask(local),local.scale);
+      result.append(el('summary','','本地结果 · '+[label,localLabel].filter(Boolean).join(' · ')),
+        note('这是已固化的本地处理结果。要修改，请撤销到这一步之前。'));
+      if (local.lockAsset) result.append(note('已保留此结果的持久保护区。'));
+      root.append(result);
+    }
     if (s.backgroundBusy || s.ctx.broken?.()) {
       for (const control of root.querySelectorAll('input,button,select')) {
         if (!control.closest('.s3-tabs')) control.disabled=true;

@@ -49,8 +49,14 @@ private struct ProjectDocument {
     let photos: [ProjectPhoto]
     let fingerprints: [String: String]
     let backgrounds: [String: BackgroundAssetRef]
+    // Version 2 carries the immutable result-asset table, even when it is empty.
+    let resultAssets: [String: ResultRaster.Info]
+    let resultUses: [ProjectStatePrivacy.ResultUse]
+    var hasV2Result: Bool { resultUses.contains { ResultReference.isV2($0.reference) } }
+    let version: Int
 
-    init(identity: UUID, state: Object, fingerprints: [String: String]) throws {
+    init(identity: UUID, state: Object, fingerprints: [String: String],
+         version: Int? = nil, keepV2: Bool = false) throws {
         self.photos = try ProjectPhoto.list(from: state)
         guard let rawPhotos = state["photos"] as? [Object], rawPhotos.allSatisfy({ photo in
                   guard let log = photo["log"] as? [Object], !log.isEmpty,
@@ -75,6 +81,22 @@ private struct ProjectDocument {
         guard Set(photos.map(\.id)) == Set(fingerprints.keys),
               fingerprints.values.allSatisfy(ProjectDisk.isDigest)
         else { throw Failure("工程的原片指纹清单无效。") }
+        // Validate the unfiltered object so a bad reference can never be cleaned into a valid one.
+        let uses = try ProjectStatePrivacy.results(in: state, fingerprints: fingerprints)
+        var found = [String: ResultRaster.Info]()
+        for use in uses {
+            for (digest, info) in use.assets {
+                if let prior = found[digest], prior != info { throw ResultReference.invalid }
+                found[digest] = info
+            }
+        }
+        if version == 1, !found.isEmpty {
+            throw AIError("ASSET_INVALID", "版本 1 的工程不能包含本地处理结果，已拒绝。")
+        }
+        let resolved = version ?? ((found.isEmpty && !keepV2) ? 1 : 2)
+        self.version = resolved
+        self.resultAssets = found
+        self.resultUses = uses
         self.identity = identity
         var references = [String: BackgroundAssetRef]()
         self.state = try ProjectStatePrivacy.localState(state, backgrounds: &references)
@@ -82,12 +104,23 @@ private struct ProjectDocument {
         self.fingerprints = fingerprints
     }
 
-    init(_ object: Object) throws {
-        guard Set(object.keys).isSubset(of: ["identity", "state", "fingerprints", "backgrounds"]),
+    init(_ object: Object, version: Int) throws {
+        guard Set(object.keys).isSubset(of: ["identity", "state", "fingerprints", "backgrounds", "resultAssets"]),
               let id = object["identity"] as? String, let identity = UUID(uuidString: id),
               let state = object["state"] as? Object, let fingerprints = object["fingerprints"] as? [String: String]
         else { throw Failure("工程清单无效或版本不支持。") }
-        try self.init(identity: identity, state: state, fingerprints: fingerprints)
+        try self.init(identity: identity, state: state, fingerprints: fingerprints, version: version)
+        if version == 2 {
+            // The table must equal exactly what the history references: no missing or extra entry.
+            guard let table = object["resultAssets"] as? Object, table.count == resultAssets.count,
+                  table.allSatisfy({ pair in
+                      guard let expected = resultAssets[pair.key] else { return false }
+                      return ResultRaster.info(pair.value) == expected
+                  })
+            else { throw AIError("ASSET_INVALID", "工程的结果资产表与历史引用不符，已拒绝。") }
+        } else if object["resultAssets"] != nil {
+            throw AIError("ASSET_INVALID", "版本 1 的工程不能包含结果资产表，已拒绝。")
+        }
         if let raw = object["backgrounds"] {
             guard let hashes = raw as? [String: String], hashes == backgrounds.mapValues(\.sha256)
             else { throw Failure("工程背景指纹清单与编辑记录不符。") }
@@ -97,6 +130,7 @@ private struct ProjectDocument {
     var object: Object {
         var result: Object = ["identity": identity.uuidString, "state": state, "fingerprints": fingerprints]
         if !backgrounds.isEmpty { result["backgrounds"] = backgrounds.mapValues(\.sha256) }
+        if version == 2 { result["resultAssets"] = resultAssets.mapValues(\.object) }
         return result
     }
     func fingerprint(for photo: ProjectPhoto) -> String { fingerprints[photo.id]! }
@@ -117,6 +151,7 @@ private struct ProjectEntry {
     var portableJobs: [String: [Object]] = [:]
 
     var name: String { location?.deletingPathExtension().lastPathComponent ?? "未命名工程" }
+    var version: Int = 1
     var summary: Object { ["name": name, "key": key.uuidString] }
 
     func linkedSource(for photo: ProjectPhoto, fingerprint: String) -> ProjectSource? {
@@ -136,7 +171,7 @@ private struct ProjectEntry {
         self.links = [:]
     }
 
-    init(_ object: Object, key: UUID) throws {
+    init(_ object: Object, key: UUID, version: Int = 1) throws {
         guard object["key"] as? String == key.uuidString,
               let id = object["identity"] as? String, let identity = UUID(uuidString: id),
               let usedAt = object["usedAt"] as? Double, usedAt.isFinite, usedAt >= 0,
@@ -163,7 +198,11 @@ private struct ProjectEntry {
             else { throw Failure("本机便携工程任务索引损坏。") }
             self.portableJobs = jobs
         }
-        if let contents = object["automatic"] as? Object { automatic = try ProjectDocument(contents) }
+        self.version = version
+        if let contents = object["automatic"] {
+            guard let document = contents as? Object else { throw Failure("本机工程索引损坏，已保留原文件。") }
+            automatic = try ProjectDocument(document, version: version)
+        }
         guard location == nil ? automatic?.identity == identity : automatic == nil else {
             throw Failure("本机工程索引与清单不匹配。")
         }
@@ -189,9 +228,12 @@ private struct ProjectLocation {
     init(_ input: URL) throws {
         guard input.isFileURL else { throw Failure("请选择本机工程文件或便携工程目录。") }
         try Stage4Data.excludeLegacy(input)
-        let parent = input.deletingLastPathComponent().resolvingSymlinksInPath()
+        let parent = URL(fileURLWithPath: Stage4Data.physical(input.deletingLastPathComponent()), isDirectory: true)
         try ProjectDisk.directory(parent)
-        url = parent.appendingPathComponent(input.lastPathComponent)
+        try LocalFile.checkComponent(input.lastPathComponent)
+        // Older entries use a path without repeated separators. Match it without following links.
+        let path = "/" + parent.path.split(separator: "/").joined(separator: "/")
+        url = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent(input.lastPathComponent)
         switch url.pathExtension.lowercased() {
         case "yjproject": portable = false
         case "yjportable": portable = true
@@ -214,11 +256,12 @@ private struct ProjectLocation {
             if try ProjectDisk.exists(originals) { try ProjectDisk.directory(originals) }
         }
         let data = try ProjectDisk.read(manifest)
-        let document = try ProjectDocument(ProjectDisk.decode(data, format: ProjectDisk.projectFormat))
+        let decoded = try ProjectDisk.decode(data, formats: [ProjectDisk.projectFormat, ProjectDisk.projectFormat2])
+        let document = try ProjectDocument(decoded.object, version: ProjectDisk.version(of: decoded.format))
         if portable {
             let publicState = ProjectPortableState(document.state).state
             let sanitized = try ProjectDocument(identity: document.identity, state: publicState,
-                                                fingerprints: document.fingerprints)
+                                                fingerprints: document.fingerprints, version: document.version)
             return (sanitized, ProjectDisk.digest(data))
         }
         return (document, ProjectDisk.digest(data))
@@ -247,6 +290,23 @@ final class ProjectStore {
     private let directory: URL
     private let photos: Photos
     private var active: Active
+    // Authorization is session-local and tied to the exact manifest or private snapshot.
+    private var writableVersions = [UUID: String]()
+
+    private var permitsV2: Bool {
+        guard let revision = active.manifestDigest ?? active.entryDigest else { return false }
+        return writableVersions[active.entry.key] == revision
+    }
+
+    private func activate(_ project: Active, permitsV2: Bool) {
+        if permitsV2, let revision = project.manifestDigest ?? project.entryDigest {
+            writableVersions[project.entry.key] = revision
+        }
+        active = project
+    }
+
+    // Revision tickets are bound to this process and can never be guessed by the renderer.
+    private let localSalt = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
 
     /// Read-only identity of the active project, used to bind export authorisations.
     var activeIdentity: UUID { active.entry.identity }
@@ -375,9 +435,8 @@ final class ProjectStore {
 
     private func withIndex<T>(_ operation: (URL) throws -> T) throws -> T {
         let fm = FileManager.default
-        try Stage4Data.excludeLegacy(directory)
-        let parent = directory.deletingLastPathComponent().resolvingSymlinksInPath()
-        let index = parent.appendingPathComponent(directory.lastPathComponent, isDirectory: true)
+        try Stage4Data.validate(homeURL, create: true)
+        let index = URL(fileURLWithPath: Stage4Data.physical(directory), isDirectory: true)
         try Stage4Data.excludeLegacy(index)
         if try !ProjectDisk.exists(index) {
             try fm.createDirectory(at: index, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -408,8 +467,9 @@ final class ProjectStore {
         let file = entryURL(key, index: index)
         guard try ProjectDisk.exists(file) else { return nil }
         let data = try ProjectDisk.read(file)
-        let object = try ProjectDisk.decode(data, format: ProjectDisk.appFormat)
-        return (try ProjectEntry(object, key: key), ProjectDisk.digest(data))
+        let decoded = try ProjectDisk.decode(data, formats: [ProjectDisk.appFormat, ProjectDisk.appFormat2])
+        return (try ProjectEntry(decoded.object, key: key, version: ProjectDisk.version(of: decoded.format)),
+                ProjectDisk.digest(data))
     }
 
     private func entries(_ index: URL) throws
@@ -435,16 +495,17 @@ final class ProjectStore {
         entry.automatic = document
         entry.usedAt = Date().timeIntervalSince1970
         let digest = try writeEntry(entry, index: index, replacing: nil)
-        active = Active(entry: entry, document: document, entryDigest: digest)
+        activate(Active(entry: entry, document: document, entryDigest: digest), permitsV2: true)
         photos.replaceProjectSources([:], fingerprints: [])
         photos.replaceBackgroundSources([:])
         return entry.summary
     }
 
     @discardableResult
-    private func writeEntry(_ entry: ProjectEntry, index: URL, replacing digest: String?) throws -> String {
-        let data = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat)
-        try ProjectDisk.write(data, to: entryURL(entry.key, index: index), replacing: digest)
+    private func writeEntry(_ entry: ProjectEntry, index: URL, replacing digest: String?,
+                            beforeCommit: () throws -> Void = {}) throws -> String {
+        let data = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat(version: entry.version))
+        try ProjectDisk.write(data, to: entryURL(entry.key, index: index), replacing: digest, beforeCommit: beforeCommit)
         return ProjectDisk.digest(data)
     }
 
@@ -485,16 +546,17 @@ final class ProjectStore {
         do {
             var entry = active.entry
             let document = try prepare(state, entry: &entry)
-            _ = try ProjectDisk.encode(document.object, format: ProjectDisk.projectFormat)
+            _ = try ProjectDisk.encode(document.object, format: ProjectDisk.projectFormat(version: document.version))
             let portable = ProjectPortableState(document.state)
             let projection = try ProjectDocument(identity: document.identity, state: portable.state,
-                                                 fingerprints: document.fingerprints)
-            _ = try ProjectDisk.encode(projection.object, format: ProjectDisk.projectFormat)
+                                                 fingerprints: document.fingerprints, version: document.version)
+            _ = try ProjectDisk.encode(projection.object, format: ProjectDisk.projectFormat(version: document.version))
             if let manifest = active.manifestDigest, !portable.localJobs.isEmpty {
                 entry.portableJobs[manifest] = portable.localJobs
             }
+            entry.version = document.version
             if entry.location == nil { entry.automatic = document }
-            _ = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat)
+            _ = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat(version: entry.version))
             try checkColorAccess()
             return ["ok": true]
         } catch let error as AIError { throw error }
@@ -563,8 +625,19 @@ final class ProjectStore {
                 throw Failure("工程含有未在当前工程登记的照片。")
             }
         }
-        let document = try ProjectDocument(identity: entry.identity, state: state, fingerprints: fingerprints)
+        let document = try ProjectDocument(identity: entry.identity, state: state, fingerprints: fingerprints,
+                                           keepV2: active.document?.version == 2)
+        if document.hasV2Result, !permitsV2 { throw Self.copyRequired }
         try checkAdvancedSources(document, entry: entry)
+        // Ordinary saves may reuse a committed result only on its original photo.
+        // New references enter the document only through commitLocal.
+        let previousUses = Dictionary(grouping: active.document?.resultUses ?? [], by: \.photoID)
+        for use in document.resultUses {
+            guard previousUses[use.photoID]?.contains(where: {
+                Self.sameJSON($0.reference, use.reference)
+            }) == true else { throw ResultReference.invalid }
+        }
+        try verifyResults(document, entry: active.entry)
         for ref in document.backgrounds.values {
             let prior = active.document?.backgrounds[ref.id]
             let imported = photos.backgroundSource(ref.id)
@@ -608,14 +681,18 @@ final class ProjectStore {
             throw Failure("工程索引已变更，请重新打开。")
         }
         let document = try prepare(state, entry: &entry)
+        let allowV2 = permitsV2 || (active.document == nil && active.entryDigest == nil && entry.location == nil)
+        entry.version = document.version
         entry.usedAt = Date().timeIntervalSince1970
         if let url = entry.location {
             let location = try ProjectLocation.registered(url)
-            let portable = location.portable ? ProjectPortableState(document.state) : nil
-            let published = try portable.map {
-                try ProjectDocument(identity: document.identity, state: $0.state, fingerprints: document.fingerprints)
+            let projection = location.portable || document.hasV2Result || active.document?.hasV2Result == true ||
+                !entry.portableJobs.isEmpty ? ProjectPortableState(document.state) : nil
+            let published = try projection.map {
+                try ProjectDocument(identity: document.identity, state: $0.state, fingerprints: document.fingerprints,
+                                    version: document.version)
             } ?? document
-            let bytes = try ProjectDisk.encode(published.object, format: ProjectDisk.projectFormat)
+            let bytes = try ProjectDisk.encode(published.object, format: ProjectDisk.projectFormat(version: published.version))
             let revision = ProjectDisk.digest(bytes)
             guard let expected = active.manifestDigest,
                   try ProjectDisk.digest(ProjectDisk.read(location.manifest)) == expected else {
@@ -639,37 +716,44 @@ final class ProjectStore {
             }
             // Commit native links first. Extra link records are harmless if publishing the
             // public manifest fails, and old fingerprints retain their previous links.
-            if let portable {
+            if let projection {
                 entry.portableJobs = entry.portableJobs.filter { $0.key == expected && $0.key != revision }
-                if !portable.localJobs.isEmpty { entry.portableJobs[revision] = portable.localJobs }
+                if !projection.localJobs.isEmpty { entry.portableJobs[revision] = projection.localJobs }
             }
             let entryDigest = try writeEntry(entry, index: index, replacing: stored?.digest)
             if revision != expected { try ProjectDisk.write(bytes, to: location.manifest, replacing: expected) }
             saved = true
-            active = Active(entry: entry, document: document, manifestDigest: revision,
-                            entryDigest: entryDigest)
+            activate(Active(entry: entry, document: document, manifestDigest: revision,
+                            entryDigest: entryDigest), permitsV2: allowV2)
         } else {
             guard stored?.digest == active.entryDigest else {
                 throw Failure("本机自动保存工程已有其他改动，请重新打开或另存。")
             }
             entry.automatic = document
             let entryDigest = try writeEntry(entry, index: index, replacing: stored?.digest)
-            active = Active(entry: entry, document: document, entryDigest: entryDigest)
+            activate(Active(entry: entry, document: document, entryDigest: entryDigest), permitsV2: allowV2)
         }
         photos.setProjectFingerprints(document.orderedFingerprints)
         return entry.summary
     }
 
     private func saveNew(_ state: Object, destination: ProjectLocation, index: URL) throws -> Object {
+        if let path = active.entry.location?.path, destination.url.path.hasPrefix(path + "/") {
+            throw Failure("请在原工程外选择新位置。")
+        }
         guard try !ProjectDisk.exists(destination.url) else {
             throw Failure("此处已有同名文件或目录，请换一个名称。")
         }
         let key = UUID()
         var entry = ProjectEntry(key: key, identity: key, location: destination.url)
         let document = try prepare(state, entry: &entry)
-        let publicState = destination.portable ? ProjectPortableState(document.state).state : document.state
-        let published = try ProjectDocument(identity: document.identity, state: publicState, fingerprints: document.fingerprints)
-        let bytes = try ProjectDisk.encode(published.object, format: ProjectDisk.projectFormat)
+        entry.version = document.version
+        let projection = destination.portable || document.hasV2Result ? ProjectPortableState(document.state) : nil
+        let publicState = projection?.state ?? document.state
+        let published = try ProjectDocument(identity: document.identity, state: publicState,
+                                            fingerprints: document.fingerprints, version: document.version)
+        let bytes = try ProjectDisk.encode(published.object, format: ProjectDisk.projectFormat(version: published.version))
+        let activeResults = try document.resultAssets.isEmpty ? nil : resultStore(for: active.entry)
         if destination.portable {
             let parent = destination.url.deletingLastPathComponent()
             let staged = parent.appendingPathComponent(".yj-\(UUID().uuidString).yjportable", isDirectory: true)
@@ -681,6 +765,9 @@ final class ProjectStore {
             _ = try copyOriginals(document.photos, document: document, entry: entry, to: package.originals)
             var copied = [URL]()
             try copyBackgrounds(published, into: package, created: &copied)
+            if let activeResults {
+                try copyResults(document, from: activeResults, into: ResultStore(parent: package.url, strict: false))
+            }
             try ProjectDisk.write(bytes, to: package.manifest)
             // Register a usable key without touching the most recently active project.
             entry.links = [:]
@@ -694,22 +781,24 @@ final class ProjectStore {
             return entry.summary
         }
 
-        let staged = try writeEntry(entry, index: index, replacing: nil)
+        var addedResults = [ResultStore.Addition]()
+        var written = false
+        let homeResults = try resultStore(for: entry)
+        defer { if !written { addedResults.forEach(homeResults.discard) } }
+        if let activeResults { addedResults = try copyResults(document, from: activeResults, into: homeResults) }
+        let revision = ProjectDisk.digest(bytes)
+        if let projection, !projection.localJobs.isEmpty { entry.portableJobs[revision] = projection.localJobs }
+        entry.usedAt = Date().timeIntervalSince1970
+        let entryDigest = try writeEntry(entry, index: index, replacing: nil)
         do {
             try ProjectDisk.write(bytes, to: destination.url)
+            written = true
         } catch {
             _ = unlink(entryURL(key, index: index).path)
             throw error
         }
-        entry.usedAt = Date().timeIntervalSince1970
-        let entryDigest: String
-        do {
-            entryDigest = try writeEntry(entry, index: index, replacing: staged)
-        } catch {
-            throw Failure("已写入另存工程，但未能切换。请从「打开工程」选择刚保存的工程。")
-        }
-        active = Active(entry: entry, document: document, manifestDigest: ProjectDisk.digest(bytes),
-                        entryDigest: entryDigest)
+        activate(Active(entry: entry, document: document, manifestDigest: revision,
+                        entryDigest: entryDigest), permitsV2: true)
         photos.replaceProjectSources(registeredSources(document))
         photos.setProjectFingerprints(document.orderedFingerprints)
         photos.replaceBackgroundSources(document.backgrounds.compactMapValues { photos.backgroundSource($0.id) })
@@ -752,15 +841,26 @@ final class ProjectStore {
         guard document.identity == entry.identity else {
             throw Failure("工程文件已被替换，请通过文件选择重新打开。")
         }
+        guard entry.version != 2 || document.version == 2 else {
+            throw AIError("ASSET_INVALID", "已升级的工程不能降级为版本 1，请恢复原清单。")
+        }
+        entry.version = document.version
         if let manifestDigest, let permissions = entry.portableJobs[manifestDigest] {
             let state = ProjectPortableState.restoring(permissions, in: document.state)
-            document = try ProjectDocument(identity: document.identity, state: state, fingerprints: document.fingerprints)
+            document = try ProjectDocument(identity: document.identity, state: state,
+                                           fingerprints: document.fingerprints, version: document.version)
         }
+        // A named or private project must be able to rebuild every result from its own store.
+        try verifyResults(document, entry: entry)
         let result = previews(document.photos, document: document, entry: entry)
         let backgrounds = restoreBackgrounds(document, entry: entry)
         entry.usedAt = Date().timeIntervalSince1970
+        let allowV2 = document.hasV2Result || (manifestDigest ?? entryDigest).map {
+            writableVersions[entry.key] == $0
+        } == true
         let committed = try writeEntry(entry, index: index, replacing: entryDigest)
-        active = Active(entry: entry, document: document, manifestDigest: manifestDigest, entryDigest: committed)
+        activate(Active(entry: entry, document: document, manifestDigest: manifestDigest, entryDigest: committed),
+                 permitsV2: allowV2)
         photos.replaceProjectSources(result.sources, unavailable: result.unavailable,
                                      fingerprints: document.orderedFingerprints)
         photos.replaceBackgroundSources(backgrounds.sources)
@@ -874,8 +974,10 @@ final class ProjectStore {
         var entry = stored.entry
         entry.link(source, id: id)
         let entryDigest = try writeEntry(entry, index: index, replacing: stored.digest)
-        active.entry = entry
-        active.entryDigest = entryDigest
+        var updated = active
+        updated.entry = entry
+        updated.entryDigest = entryDigest
+        activate(updated, permitsV2: permitsV2)
         photos.setProjectSource(source, id: id)
         return ["photo": preview]
     }
@@ -907,15 +1009,18 @@ final class ProjectStore {
             try checkActiveManifest()
             var updated = stored.entry
             updated.backgroundLinks[id, default: [:]][digest] = url.path
-            active.entryDigest = try writeEntry(updated, index: index, replacing: expected)
-            active.entry = updated
+            var next = active
+            next.entryDigest = try writeEntry(updated, index: index, replacing: expected)
+            next.entry = updated
+            activate(next, permitsV2: permitsV2)
         }
         photos.setBackgroundSource(source, id: id)
         return ["asset": asset]
     }
 
     private func checkActiveManifest() throws {
-        guard let file = active.entry.location, let revision = active.manifestDigest else { return }
+        guard let file = active.entry.location else { return }
+        guard let revision = active.manifestDigest else { throw AIError.stale }
         let location = try ProjectLocation.registered(file)
         guard try ProjectDisk.digest(ProjectDisk.read(location.manifest)) == revision else {
             throw Failure("工程文件已变更，请重新打开后再定位。")
@@ -1100,5 +1205,439 @@ final class ProjectStore {
             throw Failure("\(photo.name) · \(reason)")
         }
         throw Failure("\(photo.name) · 原片缺失或指纹不符，请先重新定位。")
+    }
+}
+
+// MARK: - Immutable local-tool results (stage 8)
+
+private typealias LocalContext = (document: ProjectDocument, position: Int, photo: Object, log: [Object],
+                                  idx: Int, fingerprint: String)
+
+extension ProjectStore {
+    fileprivate var homeURL: URL { directory.deletingLastPathComponent() }
+
+    private static let copyRequired = AIError("COPY_REQUIRED", "请另存副本保留原工程。旧版 0.8.0/0.8.1 无法编辑新版历史。")
+    private static let lockUnsupported = AIError("UNSUPPORTED", "当前编辑无法传递持久保护，请保留保护或返回较早的历史。")
+
+    private func checkLocalProject() throws {
+        try stale {
+            try Stage4Data.validate(homeURL)
+            try checkActiveManifest()
+            let index = URL(fileURLWithPath: Stage4Data.physical(directory), isDirectory: true)
+            let stored = try readEntry(active.entry.key, index: index)
+            guard stored?.digest == active.entryDigest else { throw AIError.stale }
+        }
+    }
+
+    func localNeedsCopy() throws -> Bool {
+        try checkLocalProject()
+        guard active.document != nil else { throw AIError.stale }
+        return !permitsV2
+    }
+
+    private static func sameJSON(_ first: Object, _ second: Object) -> Bool {
+        guard let a = try? JSONSerialization.data(withJSONObject: first, options: [.sortedKeys]),
+              let b = try? JSONSerialization.data(withJSONObject: second, options: [.sortedKeys]) else { return false }
+        return a == b
+    }
+
+    /// Portable packages are self-contained. Every other project uses the private data root.
+    fileprivate func resultStore(for entry: ProjectEntry) throws -> ResultStore {
+        if let url = entry.location, url.pathExtension.lowercased() == "yjportable" {
+            return ResultStore(parent: try ProjectLocation.registered(url).url, strict: false)
+        }
+        return ResultStore(parent: URL(fileURLWithPath: Stage4Data.physical(homeURL), isDirectory: true), strict: true)
+    }
+
+    private func replay(_ use: ProjectStatePrivacy.ResultUse, store: ResultStore,
+                        check: LocalCheck = {}) throws -> LocalPixels {
+        try LocalResult.replay(use.reference) { digest in
+            guard let info = use.assets[digest] else { throw ResultRaster.invalid }
+            return try store.read(digest, info, check: check)
+        }
+    }
+
+    private func verifyLockTransitions(_ document: ProjectDocument, read: (String, ResultRaster.Info) throws -> Data,
+                                       check: LocalCheck = {}) throws {
+        for (prior, next) in ProjectStatePrivacy.lockTransitions(in: document.state) {
+            try check()
+            guard let next, let currentMask = next["lockAsset"] as? String,
+                  ResultRaster.integer(prior["width"]) == ResultRaster.integer(next["width"]),
+                  ResultRaster.integer(prior["height"]) == ResultRaster.integer(next["height"]) else {
+                throw ResultReference.invalid
+            }
+            let sameLock = prior["lockAsset"] as? String == currentMask
+            let samePixels = prior["resultDigest"] as? String == next["resultDigest"] as? String
+            if sameLock && samePixels { continue }
+            try autoreleasepool {
+                let oldAssets = try ResultReference.check(prior, origin: nil)
+                let newAssets = try ResultReference.check(next, origin: nil)
+                let lock = try ResultReference.lock(prior, assets: oldAssets, read: read)
+                if !sameLock {
+                    let newLock = try ResultReference.lock(next, assets: newAssets, read: read)
+                    guard try ResultReference.preserves(lock, in: newLock, check: check) else {
+                        throw ResultReference.invalid
+                    }
+                }
+                if !samePixels {
+                    let before = try LocalResult.replay(prior) { digest in
+                        guard let info = oldAssets[digest] else { throw ResultReference.invalid }
+                        return try read(digest, info)
+                    }
+                    let after = try LocalResult.replay(next) { digest in
+                        guard let info = newAssets[digest] else { throw ResultReference.invalid }
+                        return try read(digest, info)
+                    }
+                    try Self.verifyProtectedPixels(lock, before: before, after: after,
+                                                   mismatch: ResultReference.invalid, check: check)
+                }
+            }
+        }
+    }
+
+    /// Cold-open validates every distinct result, including final patch composition.
+    private func verifyResults(_ document: ProjectDocument, entry: ProjectEntry,
+                               check: LocalCheck = {}) throws {
+        guard !document.resultUses.isEmpty else { return }
+        let store = try resultStore(for: entry)
+        let names = Dictionary(uniqueKeysWithValues: document.photos.map { ($0.id, $0.name) })
+        var validated = Set<Data>()
+        for use in document.resultUses {
+            try check()
+            let key = try JSONSerialization.data(withJSONObject: use.reference, options: [.sortedKeys])
+            guard validated.insert(key).inserted else { continue }
+            do { _ = try autoreleasepool { try replay(use, store: store, check: check) } }
+            catch let error as AIError where error.code == "ASSET_INVALID" {
+                let name = names[use.photoID].flatMap { ProjectStatePrivacy.isAbsolute($0) ? nil : $0 } ?? "照片"
+                throw AIError("ASSET_INVALID", "「\(name)」\(use.location)的本地处理结果无法恢复。\(error.message)")
+            }
+        }
+        try verifyLockTransitions(document, read: { try store.read($0, $1, check: check) }, check: check)
+    }
+
+    /// Copies exactly the assets the document references. Returns files this call created.
+    @discardableResult
+    private func copyResults(_ document: ProjectDocument, from source: ResultStore,
+                             into target: ResultStore) throws -> [ResultStore.Addition] {
+        var created = [ResultStore.Addition]()
+        do {
+            for (digest, info) in document.resultAssets.sorted(by: { $0.key < $1.key }) {
+                if source.parent.standardizedFileURL.path == target.parent.standardizedFileURL.path {
+                    continue
+                }
+                if let addition = try target.add(digest, source.read(digest, info)) { created.append(addition) }
+            }
+            return created
+        } catch {
+            created.forEach(target.discard)
+            throw error
+        }
+    }
+
+    // MARK: revision, reading and commit
+
+    fileprivate func localContext(photoId: String, baseIdx: Int) throws -> LocalContext {
+        guard (0...299).contains(baseIdx), let document = active.document,
+              document.state["curId"] as? String == photoId,
+              let fingerprint = document.fingerprints[photoId],
+              let list = document.state["photos"] as? [Object],
+              let position = list.firstIndex(where: { $0["id"] as? String == photoId }),
+              let log = list[position]["log"] as? [Object],
+              let idx = ResultRaster.integer(list[position]["idx"]), idx == baseIdx, idx < log.count
+        else { throw AIError.stale }
+        return (document, position, list[position], log, idx, fingerprint)
+    }
+
+    /// The original and every upstream result must still be exactly what the history records.
+    fileprivate func verifyUpstream(_ context: LocalContext, check: LocalCheck = {}) throws {
+        guard let source = context.document.photos.first(where: { $0.id == context.photo["id"] as? String }) else {
+            throw AIError.stale
+        }
+        var candidates = [ProjectSource]()
+        if let registered = photos.projectSource(source.id) { candidates.append(registered) }
+        candidates += (try? sources(for: source, fingerprint: context.fingerprint, entry: active.entry)) ?? []
+        var tried = Set<URL>()
+        var original = false
+        for candidate in candidates where tried.insert(candidate.url).inserted {
+            try check()
+            if let bytes = try? LocalFile.readSelected(candidate.url, limit: ProjectDisk.originalLimit),
+               ProjectDisk.digest(bytes) == context.fingerprint { original = true; break }
+        }
+        try check()
+        guard original else { throw AIError("STALE", "原片缺失或内容已变更，请重新定位原片后再处理。") }
+        var assets = [String: ResultRaster.Info]()
+        for step in context.log[0...context.idx] {
+            guard let reference = (step["pro"] as? Object)?["localResult"] else { continue }
+            assets.merge(try ResultReference.check(reference, origin: context.fingerprint)) { $1 }
+        }
+        guard !assets.isEmpty else { return }
+        let store = try resultStore(for: active.entry)
+        for (digest, info) in assets.sorted(by: { $0.key < $1.key }) { try store.verify(digest, info, check: check) }
+    }
+
+    fileprivate func revisionDigest(_ context: LocalContext) throws -> String {
+        var assets = Set<String>()
+        for step in context.log[0...context.idx] {
+            guard let reference = (step["pro"] as? Object)?["localResult"] else { continue }
+            assets.formUnion(try ResultReference.check(reference, origin: context.fingerprint).keys)
+        }
+        var body: Object = [
+            "identity": active.entry.identity.uuidString, "photo": context.photo["id"] as? String ?? "",
+            "idx": context.idx, "origin": context.fingerprint, "log": Array(context.log[0...context.idx]),
+            "assets": assets.sorted(),
+            "entry": active.entryDigest.map { $0 as Any } ?? NSNull(),
+            "manifest": active.manifestDigest.map { $0 as Any } ?? NSNull()
+        ]
+        body["salt"] = localSalt.base64EncodedString()
+        guard JSONSerialization.isValidJSONObject(body) else { throw AIError.invalid }
+        return ProjectDisk.digest(try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]))
+    }
+
+    private func stale<T>(_ body: () throws -> T) throws -> T {
+        do { return try body() }
+        catch let error as AIError { throw error }
+        catch { throw AIError.stale }
+    }
+
+    func localRevision(photoId: String, baseIdx: Int, v: [Int], pro: Object) throws -> String {
+        let context = try localContext(photoId: photoId, baseIdx: baseIdx)
+        let step = context.log[context.idx]
+        let saved = (step["v"] as? [Any])?.map(ResultRaster.integer)
+        guard v.count == 10, v.allSatisfy({ (-100...100).contains($0) }), saved?.count == 10,
+              saved?.compactMap({ $0 }) == v,
+              Self.sameJSON(step["pro"] as? Object ?? [:], pro) else { throw AIError.stale }
+        try checkLocalProject()
+        try verifyUpstream(context)
+        return try revisionDigest(context)
+    }
+
+    func localAnchor(photoId: String, index: Int) throws -> Object {
+        try stale {
+            try checkLocalProject()
+            guard let document = active.document, document.state["curId"] as? String == photoId,
+                  let list = document.state["photos"] as? [Object],
+                  let position = list.firstIndex(where: { $0["id"] as? String == photoId }),
+                  let current = ResultRaster.integer(list[position]["idx"]), (0...299).contains(current),
+                  (0...current).contains(index), let log = list[position]["log"] as? [Object],
+                  log.indices.contains(index), let fingerprint = document.fingerprints[photoId],
+                  let values = log[index]["v"] as? [Any], values.count == 10,
+                  values.allSatisfy({ ResultRaster.integer($0).map { (-100...100).contains($0) } == true })
+            else { throw AIError.stale }
+            let context: LocalContext = (document, position, list[position], log, index, fingerprint)
+            do { try verifyUpstream(context) } catch { throw AIError.stale }
+            return ["v": values, "pro": log[index]["pro"] as? Object ?? [:]]
+        }
+    }
+
+    private func localUse(id: String, reference: Object) throws -> ProjectStatePrivacy.ResultUse {
+        try checkLocalProject()
+        guard let document = active.document, let origin = document.fingerprints[id] else { throw AIError.stale }
+        _ = try ResultReference.check(reference, origin: origin)
+        guard let use = document.resultUses.first(where: {
+            $0.photoID == id && Self.sameJSON($0.reference, reference)
+        }) else { throw ResultReference.invalid }
+        return use
+    }
+
+    func localPixels(id: String, reference: Object) throws -> LocalPixels {
+        try replay(localUse(id: id, reference: reference), store: resultStore(for: active.entry))
+    }
+
+    func localLock(id: String, reference: Object) throws -> Data {
+        let use = try localUse(id: id, reference: reference)
+        let store = try resultStore(for: active.entry)
+        _ = try replay(use, store: store)
+        return try ResultReference.lock(use.reference, assets: use.assets) { try store.read($0, $1) }
+    }
+
+    private static func unpacked(_ value: Any, tables: [Object], field: String? = nil) -> Any {
+        if let object = value as? Object {
+            if field == "lut", object.count == 1, let index = ResultRaster.integer(object["table"]),
+               tables.indices.contains(index) { return tables[index] }
+            return object.reduce(into: Object()) { result, entry in
+                result[entry.key] = unpacked(entry.value, tables: tables, field: entry.key)
+            }
+        }
+        if let list = value as? [Any], !(value is [NSNumber]) { return list.map { unpacked($0, tables: tables) } }
+        return value
+    }
+
+    private static func canonical(_ state: Object) throws -> Data {
+        var plain = state
+        let tables = plain.removeValue(forKey: "tables") as? [Object] ?? []
+        let value = unpacked(plain, tables: tables)
+        guard JSONSerialization.isValidJSONObject(value) else { throw AIError.invalid }
+        return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+    }
+
+    private static func verifyProtectedPixels(_ lock: Data, before: LocalPixels, after: LocalPixels,
+                                              mismatch: AIError = lockUnsupported, check: LocalCheck) throws {
+        guard before.width == after.width, before.height == after.height,
+              before.rgba.count == lock.count * 4, after.rgba.count == before.rgba.count
+        else { throw mismatch }
+        try lock.withUnsafeBytes { (mask: UnsafeRawBufferPointer) in
+            try before.rgba.withUnsafeBytes { (prior: UnsafeRawBufferPointer) in
+                try after.rgba.withUnsafeBytes { (next: UnsafeRawBufferPointer) in
+                    for i in 0..<mask.count {
+                        if i.isMultiple(of: 65_536) { try check() }
+                        guard mask[i] == 255 else { continue }
+                        let at = i * 4
+                        guard prior[at..<at + 4].elementsEqual(next[at..<at + 4]) else { throw mismatch }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publishes one new history step. Everything fallible is prepared first; the last
+    /// `check()` runs inside the file replacement right before the rename, and nothing after a
+    /// successful rename can throw.
+    func commitLocal(photoId: String, baseIdx: Int, expected: String, product: LocalProduct,
+                     state: Object, check: LocalCheck) throws -> Int {
+        try check()
+        do {
+            return try withIndex { index in try commit(index, photoId, baseIdx, expected, product, state, check) }
+        } catch let error as Failure {
+            throw AIError(error.message.contains("另一个影简窗口") ? "BUSY" : "STORAGE", error.message)
+        }
+    }
+
+    private func commit(_ index: URL, _ photoId: String, _ baseIdx: Int, _ expected: String, _ product: LocalProduct,
+                        _ state: Object, _ check: LocalCheck) throws -> Int {
+        try Stage4Data.validate(homeURL)
+        let context = try localContext(photoId: photoId, baseIdx: baseIdx)
+        try stale { try checkActiveManifest() }
+        try verifyUpstream(context)
+        guard try revisionDigest(context) == expected else { throw AIError.stale }
+
+        let reference = product.reference
+        let assets = try ResultReference.check(reference, origin: context.fingerprint)
+        let allowV2 = permitsV2
+        if ResultReference.isV2(reference), !allowV2 { throw Self.copyRequired }
+        let label = try LocalResult.label(reference)
+        guard product.label == label, Set(product.files.keys).isSubset(of: Set(assets.keys)) else {
+            throw AIError.invalid
+        }
+
+        // The new snapshot must be the saved one plus exactly this step.
+        func make(_ raw: Object) throws -> ProjectDocument {
+            do {
+                return try ProjectDocument(identity: active.entry.identity, state: raw,
+                                           fingerprints: context.document.fingerprints, version: 2)
+            } catch let error as Failure { throw AIError("INVALID", error.message) }
+        }
+        var base = context.document.state
+        var list = base["photos"] as? [Object] ?? []
+        var photo = context.photo
+        var log = Array(context.log[0...context.idx])
+        let appended: Object = ["layer": NSNull(), "name": label, "pro": ["localResult": reference],
+                                "v": [Int](repeating: 0, count: 10)]
+        log.append(appended)
+        if log.count > 300 { log.remove(at: 1) }
+        photo["log"] = log
+        photo["idx"] = log.count - 1
+        for key in ["points", "layers", "masks"] { photo[key] = [Any]() }
+        list[context.position] = photo
+        base["photos"] = list
+        let expectedDocument = try make(base)
+        let candidate = try make(state)
+        guard let rawPhotos = state["photos"] as? [Object], rawPhotos.indices.contains(context.position),
+              let rawLog = rawPhotos[context.position]["log"] as? [Object],
+              rawLog.count == log.count, let rawStep = rawLog.last, Self.sameJSON(rawStep, appended),
+              candidate.resultAssets == expectedDocument.resultAssets else { throw AIError.invalid }
+        var normalized = candidate.state
+        var normalizedPhotos = normalized["photos"] as? [Object] ?? []
+        guard normalizedPhotos.indices.contains(context.position) else { throw AIError.invalid }
+        for key in ["points", "layers", "masks"] where normalizedPhotos[context.position][key] == nil {
+            normalizedPhotos[context.position][key] = [Any]()
+        }
+        normalized["photos"] = normalizedPhotos
+        guard try Self.canonical(expectedDocument.state) == Self.canonical(normalized) else { throw AIError.invalid }
+        let newIdx = log.count - 1
+
+        guard let stored = try? readEntry(active.entry.key, index: index), stored.digest == active.entryDigest,
+              stored.entry.identity == active.entry.identity,
+              stored.entry.location?.path == active.entry.location?.path else { throw AIError.stale }
+        let store = try resultStore(for: active.entry)
+        func read(_ digest: String, _ info: ResultRaster.Info) throws -> Data {
+            try check()
+            if let bytes = product.files[digest] {
+                guard ProjectDisk.digest(bytes) == digest, try ResultRaster.validate(bytes) == info
+                else { throw ResultRaster.invalid }
+                return bytes
+            }
+            return try store.read(digest, info, check: check)
+        }
+        // A product assembled from valid individual files must also replay before publication.
+        try autoreleasepool {
+            let next = try LocalResult.replay(reference) { digest in
+                guard let info = assets[digest] else { throw ResultRaster.invalid }
+                return try read(digest, info)
+            }
+            let currentPro = context.log[context.idx]["pro"] as? Object ?? [:]
+            if let prior = currentPro["localResult"] as? Object, prior["lockAsset"] != nil {
+                let priorAssets = try ResultReference.check(prior, origin: context.fingerprint)
+                let inherited = try ResultReference.lock(prior, assets: priorAssets) {
+                    try store.read($0, $1, check: check)
+                }
+                let carried = try ResultReference.lock(reference, assets: assets, read: read)
+                guard try ResultReference.preserves(inherited, in: carried, check: check) else {
+                    throw Self.lockUnsupported
+                }
+                let previous = try LocalResult.replay(prior) { digest in
+                    guard let info = priorAssets[digest] else { throw ResultRaster.invalid }
+                    return try store.read(digest, info, check: check)
+                }
+                try Self.verifyProtectedPixels(inherited, before: previous, after: next, check: check)
+            }
+        }
+        // This walks redo, versions and queued work even when the current branch did not change them.
+        // Every existing result must still be recoverable when the new history is published.
+        try verifyResults(context.document, entry: active.entry, check: check)
+        try verifyLockTransitions(candidate, read: read, check: check)
+
+        var created = [ResultStore.Addition]()
+        var committed = false
+        defer { if !committed { created.forEach(store.discard) } }
+        for (digest, bytes) in product.files.sorted(by: { $0.key < $1.key }) {
+            try check()
+            if let addition = try store.add(digest, bytes, check: check) { created.append(addition) }
+        }
+        try verifyUpstream(context, check: check)
+
+        var entry = stored.entry
+        entry.version = 2
+        if let url = entry.location {
+            let location = try ProjectLocation.registered(url)
+            let projection = location.portable || candidate.hasV2Result || context.document.hasV2Result ||
+                !entry.portableJobs.isEmpty ? ProjectPortableState(candidate.state) : nil
+            let published = try projection.map {
+                try ProjectDocument(identity: candidate.identity, state: $0.state,
+                                    fingerprints: candidate.fingerprints, version: 2)
+            } ?? candidate
+            let bytes = try ProjectDisk.encode(published.object, format: ProjectDisk.projectFormat2)
+            let revision = ProjectDisk.digest(bytes)
+            guard let manifest = active.manifestDigest else { throw AIError.stale }
+            if let projection {
+                entry.portableJobs = entry.portableJobs.filter { $0.key == manifest && $0.key != revision }
+                if !projection.localJobs.isEmpty { entry.portableJobs[revision] = projection.localJobs }
+            }
+            try ProjectDisk.write(bytes, to: location.manifest, replacing: manifest, beforeCommit: check)
+            committed = true
+            // The named manifest is authoritative. Open repairs a lagging entry after
+            // an interrupted index update, and a committed result is never rolled back.
+            let entryDigest = (try? writeEntry(entry, index: index, replacing: stored.digest)) ?? stored.digest
+            activate(Active(entry: entry, document: candidate, manifestDigest: revision, entryDigest: entryDigest),
+                     permitsV2: allowV2)
+        } else {
+            entry.automatic = candidate
+            let data = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat2)
+            try ProjectDisk.write(data, to: entryURL(entry.key, index: index), replacing: stored.digest,
+                                  beforeCommit: check)
+            committed = true
+            activate(Active(entry: entry, document: candidate, manifestDigest: nil,
+                            entryDigest: ProjectDisk.digest(data)), permitsV2: allowV2)
+        }
+        return newIdx
     }
 }

@@ -118,6 +118,12 @@
   /* ---------- 编辑记录 ---------- */
   function commit(p, name, next, opts = {}) {
     if (D.broken) { toast('工程恢复失败，当前为只读状态，请先从「工程」菜单打开或新建工程。'); return false; }
+    if (st(p).pro?.localResult?.lockAsset) {
+      S.live=null;
+      toast('这一步含持久保护区。请用本地处理继续编辑，或撤销到前一步。');
+      if (!opts.quiet) refresh(false);
+      return false;
+    }
     const nextPro = ('pro' in next) ? (next.pro ?? {}) : (st(p).pro ?? {});
     const n = { pro: clone(nextPro), v: clampV(next.v), layer: next.layer ? normLayer(next.layer) : null };
     if (n.layer?.groups) {
@@ -132,7 +138,7 @@
     }
     S.live = null;
     if (same(n, st(p))) { if (!opts.quiet) refresh(); return false; }
-     if (photo() === p) { window.AIUI?.leave(); window.AIGenUI?.leave?.(); }
+     if (photo() === p) { window.AIUI?.leave(); clearInstructionLocal(); window.AIGenUI?.leave?.(); window.LocalTools?.invalidate(); }
     if (photo() === p) discardColor(false);
     p.log = p.log.slice(0, p.idx + 1);
     p.log.push({ name: clean(name, 60), v: n.v, layer: n.layer, pro:n.pro });
@@ -150,7 +156,8 @@
   function jump(j) {
     if (D.broken) { toast('工程恢复失败，当前为只读状态，请先从「工程」菜单打开或新建工程。'); return; }
     const p = photo(); if (!p || j < 0 || j >= p.log.length || j === p.idx) return;
-     window.AIUI?.leave(); window.AIGenUI?.leave?.();
+     window.AIUI?.leave(); clearInstructionLocal(); window.AIGenUI?.leave?.(); window.LocalTools?.invalidate();
+    clearNative(p);
     discardColor(false);
     p.idx = j; S.live = null; syncSlots(p, st(p).pro); refresh();
   }
@@ -275,12 +282,12 @@
   }
 
   /* ---------- 渲染 ---------- */
-  function refresh() {
+  function refresh(save = true) {
     renderHeader();
     syncSource();
     renderNav();
     renderPanel();
-    syncStrip();
+    syncStrip(save);
     paint();
   }
 
@@ -322,8 +329,9 @@
     $('docTitle').textContent = p ? p.name : (S.photos.length ? '未选择照片' : '未打开照片');
     $('docTitle').title = p ? p.name : '';
     const n = S.photos.length, m = S.photos.filter(edited).length;
+    const {width,height} = p ? st(p).pro?.localResult || p : {};
     $('docMeta').textContent = p
-      ? `${p.width && p.height ? p.width + ' × ' + p.height + ' · ' : ''}${S.photos.indexOf(p) + 1}/${n} · 已调整 ${m} 张`
+      ? `${width && height ? width + ' × ' + height + ' · ' : ''}${S.photos.indexOf(p) + 1}/${n} · 已调整 ${m} 张`
       : '';
     document.title = p ? `${p.name} · 影简` : '影简';
   }
@@ -426,12 +434,14 @@
   function analyzePhoto(p, opts = {}) {
     if (!p || p.missing || p.pending) return Promise.resolve({ id: p?.id || '', faces: [], hasPersonMask: false, hasAlpha: !!p?.hasAlpha });
     const generated = st(p)?.pro?.generated;
-    const key = generated ? JSON.stringify([generated.asset?.id || '', generated.asset?.sha256 || '', generated.task || '']) : 'original';
+    const local=st(p)?.pro?.localResult;
+    const key = local ? JSON.stringify([projectGen,p.id,p.idx,st(p).pro,st(p).v]) :
+      generated ? JSON.stringify([generated.asset?.id || '', generated.asset?.sha256 || '', generated.task || '']) : 'original';
     if (p.analysis && p.analysisKey === key && (opts.compact || !p.analysis._compact)) { touchAnalysis(p); return Promise.resolve(p.analysis); }
     if (p.analysisP && p.analysisPKey === key) return p.analysisP;
     p.analysisPKey = key;
     let request;
-    request = YJ.call('analyzePortrait', { id: p.id, ...(generated ? {pro: st(p).pro} : {}) }).then(res => {
+    request = YJ.call('analyzePortrait', { id: p.id, ...(generated || local ? {pro: st(p).pro} : {}) }).then(res => {
       if (S.photos.includes(p) && p.analysisPKey === key) {
         p.analysis = res;
         p.analysisKey = key;
@@ -625,6 +635,363 @@
   const hpNotice = p => hpOn(p) ? html`<p class="notice hp">高精度照片（HEIC / TIFF / RAW）：调整后的画面由原生按高精度链路重新生成，会有短暂等待；滤镜缩略图只是 8 位示意。</p>` : '';
   let watermarkError='', previewTarget=null;
   const watermarkMissing = w => w?.kind==='image' && missingBackgrounds.has(w.assetId);
+  const stagesWithDamage = () => S.photos.some(p=>p.localDamage?.has(st(p)));
+  function syncLocalDamage(p) {
+    const damaged=!!p?.localDamage?.has(st(p));
+    $('photo').classList.toggle('local-result-damaged',damaged);
+    if (damaged) $('photo').setAttribute('aria-label','这一步的本地结果文件损坏，可回到之前的步骤继续编辑。');
+    else $('photo').removeAttribute('aria-label');
+  }
+  let localRevision=0, instructionLocal=null, refinement=null;
+  const copyLocalText='请另存副本保留原工程。旧版 0.8.0/0.8.1 无法编辑新版历史。';
+  function localTargetFacts(p) {
+    const analysis=p.analysis;
+    const valid=label=>typeof label==='string' && /^(?:0[1-9]|[12][0-9]|3[0-2]|m[1-9][0-9]?)$/.test(label);
+    const faces=(analysis?.faces??[]).filter(f=>valid(f.label));
+    const manual=Object.entries(st(p).pro?.portrait?.people??{}).flatMap(([label,f])=>
+      valid(label) && label.startsWith('m') && f.manual && Array.isArray(f.box) ? [{label,box:f.box}] : []);
+    const unique=Array.from(new Map([...faces,...manual].map(f=>[f.label,f])).values());
+    const background=analysis?.hasPersonMask===true && Array.isArray(analysis.personBox);
+    const subject=background && faces.length===1 ? faces[0]:null;
+    const persons=subject?[subject,...manual.filter(f=>{
+      const [x,y,w,h]=f.box, [u,v,a,b]=subject.box??[];
+      return x+w/2>=u && x+w/2<u+a && y+h/2>=v && y+h/2<v+b;
+    })]:[];
+    // Portrait analysis gives candidates. The native plan still verifies the final rendered scope.
+    return {faces:unique,persons,background};
+  }
+  function localTransaction(p,history,baseIdx,projectEpoch,mode) {
+    const tools=window.LocalTools;
+    const isCurrent=()=>photo()===p && p.idx===baseIdx && st(p)===history && projectGen===projectEpoch && S.mode===mode;
+    const readOnly=()=>!D.ready || D.broken || D.legacy || !!p.localDamage?.has(history);
+    const binding=()=>({photoId:p.id,baseIdx,projectEpoch,revision:++localRevision,requestId:crypto.randomUUID()});
+    async function prepare() {
+      if (!isCurrent() || readOnly() || S.busy || activeWork || materialTxn || S.live || styleTrial) throw Error('当前画面尚未就绪。');
+      await flush();
+      if (!isCurrent() || readOnly()) throw Error('当前画面已改变。');
+    }
+    function offerCopy() {
+      if (!isCurrent() || readOnly() || S.busy) return;
+      modal({title:'另存工程副本',body:html`<p>${copyLocalText}</p>`,
+        cancel:'返回',ok:'另存副本…',onOk:()=>async()=>{
+          if (!isCurrent() || readOnly()) return;
+          clearTimeout(saveTimer);
+          await busy('正在另存副本…',async()=>{
+            if (saving) await saving;
+            if (!await tools.release() || !isCurrent()) throw Error('当前预览已改变，请重新预览。');
+            // Pass pending edits straight to the copy. Do not flush to the source.
+            const state=snapshot();
+            const res=await YJ.call('saveProjectAs',{state});
+            if (res?.cancelled) return;
+            if (!res?.key || res.key===D.key) throw Error('未能创建不同位置的副本。');
+            window.AIUI?.invalidate();
+            tools.invalidate();
+            refinement=null;
+            projectGen++;
+            D.ready=true;D.name=res.name;D.key=res.key;written=revision;savedState=state;
+            printUI.update();renderPanel();status('已另存工程');
+            toast('已另存副本，请在副本中重新预览。');
+          });
+        },onOpen:d=>{d.querySelector('[data-close]')?.focus();}});
+    }
+    async function recover(b,idx,resultDigest) {
+      try {
+        const ack=await YJ.call('localCancel',b);
+        if (ack?.ok!==true || !tools.sameBinding(b,ack) || !D.key) throw Error('无法核对提交状态。');
+        const res=await YJ.call('openProject',{key:D.key});
+        if (res?.cancelled || !res?.state) throw Error('无法读取活动工程。');
+        const row=res.state.photos?.find(q=>q.id===p.id);
+        if (row?.idx===idx && row.log?.[idx]?.pro?.localResult?.resultDigest===resultDigest) return true;
+        restore(res);
+        toast('已从工程重新读取记录，请核对当前步骤。');
+      } catch {
+        D.broken=true;clearTimeout(saveTimer);
+        status('本地结果保存状态待确认',true);renderHeader();
+        toast('请重新打开工程核对本地结果的保存状态。');
+      }
+      return false;
+    }
+    async function apply(ticket,beforeInstall) {
+      const replyError=reply=>tools.checkedError(reply,ticket.binding);
+      try {
+        return await busy('正在保存本地结果…',async()=>{
+          await flush();
+          if (!isCurrent() || readOnly()) return tools.error('STALE');
+          const b=ticket.binding;
+          const reply=await YJ.call('localApply',{...b,previewId:ticket.previewId});
+          if (reply?.ok!==true) return replyError(reply);
+          const receipt=tools.uuid(reply.receipt) && tools.sameBinding(b,reply) ? {...b,receipt:reply.receipt} : null;
+          if (!receipt || !isCurrent() || reply.label!==ticket.label || !tools.checkedResult(reply.localResult,ticket)) {
+            if (receipt) await YJ.call('localFinish',{...receipt,accept:false});
+            return tools.error('INVALID');
+          }
+          const {localResult,label}=reply;
+          let state,idx;
+          try {
+            const position=savedState?.photos.findIndex(q=>q.id===p.id)??-1;
+            const row=savedState?.photos[position];
+            if (!row || savedState.curId!==p.id || row.idx!==baseIdx) throw Error('工程保存状态已改变。');
+            const log=[...row.log.slice(0,baseIdx+1),{v:YJ.zero(),layer:null,pro:{localResult},name:label}];
+            if (log.length>300) log.splice(1,1);
+            idx=log.length-1;
+            // Native compares the complete saved state, including inactive photos and view settings.
+            const photos=savedState.photos.slice();
+            photos[position]={...row,log,idx,points:[],layers:[],masks:[]};
+            state={...savedState,photos};
+          } catch {
+            await YJ.call('localFinish',{...receipt,accept:false});
+            return tools.error('INVALID');
+          }
+          const resultDigest=localResult.resultDigest;
+          const request={...receipt,accept:true,state};
+          const valid=ack=>ack?.ok===true && tools.sameBinding(b,ack) && ack.accepted===true &&
+            ack.idx===idx && ack.resultDigest===resultDigest;
+          let ack;
+          for (let attempt=0;attempt<2;attempt++) {
+            let deadline;
+            try {
+              ack=await Promise.race([YJ.call('localFinish',request),new Promise((_,reject)=>{
+                deadline=setTimeout(()=>reject(Error('local receipt timeout')),8000);
+              })]);
+              if (valid(ack) || ack?.ok===false && tools.sameBinding(b,ack)) break;
+            } catch {} finally {clearTimeout(deadline);}
+          }
+          if (!valid(ack)) {
+            if (ack?.ok===false && tools.sameBinding(b,ack)) return replyError(ack);
+            if (!await recover(b,idx,resultDigest) || !isCurrent()) return tools.error('STALE');
+            ack={...b,ok:true,accepted:true,idx,resultDigest};
+          }
+          const next={v:YJ.zero(),layer:null,pro:{localResult:clone(localResult)},name:label};
+          const log=[...p.log.slice(0,p.idx+1),next];
+          if (log.length>300) log.splice(1,1);
+          p.log=log;p.idx=log.length-1;syncSlots(p,next.pro);
+          refinement=mode==='ai' && ticket.planId && tools.uuid(ack.refineId) ?
+            {id:ack.refineId,plan:ticket.plan,p,projectEpoch,history:next,until:Date.now()+120000,
+              anchor:ticket.anchor??{v:history.v,pro:history.pro??{}}} : null;
+          // The receipt has been consumed. Clear the preview before re-mounting the new history.
+          beforeInstall?.();
+          p.analysis=p.analysisP=p.analysisKey=p.analysisPKey=null;
+          p.tpx=null;p.tkey='';S.live=null;S.hold=false;S.view='after';
+          written=revision;savedState=state;clearNative(p);invalidateEffect();refresh(false);
+          status('已自动保存');toast('已应用。按 ⌘Z 可撤销。');
+          return ack;
+        });
+      } catch { return tools.error('INVALID'); }
+    }
+    return {isCurrent,readOnly,binding,prepare,offerCopy,apply};
+  }
+
+  function clearInstructionLocal() {
+    instructionLocal?.drop();
+    instructionLocal=null;
+    refinement=null;
+  }
+  function localInstruction(p,history,baseIdx,epoch) {
+    if (instructionLocal?.matches(p,history,epoch)) return instructionLocal.api;
+    const tools=window.LocalTools;
+    if (!tools) return;
+    instructionLocal?.drop();
+    const tx=localTransaction(p,history,baseIdx,epoch,'ai');
+    const {isCurrent}=tx;
+    const stage=$('photo'), effect=$('effect'), split=$('split');
+    const view=document.createElement('div'), faceLayer=tools.faceOverlay(stage);
+    view.className='yj-local-compare yj-instruction-compare';view.hidden=true;view.setAttribute('aria-hidden','true');
+    stage.querySelector('#line').before(view);
+    let job, preview, diagnostic=[], applying=false, deadline, regionSeq=0, alive=true;
+    const matches=(q,step,gen)=>alive && q===p && step===history && gen===epoch;
+    const active=()=>alive && isCurrent();
+    const validRefinement=()=>refinement?.p===p && refinement.history===history &&
+      refinement.projectEpoch===epoch && Date.now()<refinement.until ? refinement : null;
+    const sync=()=>{
+      if (!preview) return;
+      const original=S.hold || S.view==='orig';
+      const dual=!S.hold && S.view==='dual';
+      const {beforeImage,afterImage}=preview;
+      beforeImage.hidden=!original && !dual;afterImage.hidden=original;
+      afterImage.style.clipPath=dual?effect.style.clipPath:'';
+      beforeImage.style.clipPath=dual?'inset(0 '+(100-Number(split.value))+'% 0 0)':'';
+    };
+    const observer=new MutationObserver(sync);
+    observer.observe(effect,{attributes:true,attributeFilter:['style','class']});
+    split.addEventListener('input',sync);
+    function clearView() {
+      ++regionSeq;preview=null;clearTimeout(deadline);
+      view.hidden=true;view.replaceChildren();diagnostic=[];faceLayer.show([]);
+    }
+    function cancel() {
+      if (applying) return Promise.resolve(tools.error('BUSY'));
+      const old=job;
+      job=null;clearView();
+      if (!old?.sent) return Promise.resolve({ok:true,cancelled:true});
+      return tools.cancelNative(old.binding).then(ok=>ok?{...old.binding,ok:true,cancelled:true}:tools.error('RELEASE'));
+    }
+    const expire=()=>{
+      clearTimeout(deadline);deadline=setTimeout(()=>void cancel(),120000);
+    };
+    const current=a=>active() && a===job;
+    const context=()=>{
+      const previous=job?.ready?.plan && !applying ? job.ready.plan : validRefinement()?.plan;
+      const anchor=job?.anchor ?? validRefinement()?.anchor;
+      const facts=localTargetFacts(p);
+      const mask=tools.planMask(p,history,epoch);
+      return clone({v:anchor?.v??history.v,pro:anchor?.pro??history.pro??{},faces:facts.faces.map(f=>f.label),
+        persons:facts.persons.map(f=>f.label),background:facts.background,...mask,...(previous?{previous}:{})});
+    };
+    function showCopy(result) {
+      if (result.code==='COPY_REQUIRED' && active()) tx.offerCopy();
+      return result;
+    }
+    async function preparePlan(input,refine) {
+      if (!active() || applying || tx.readOnly() || !tools.localSpec()) return tools.error('STALE');
+      if (tools.isHigh(p.meta)) return tools.error('HIGH_DEPTH');
+      const {text,candidate,focusStep}=input??{};
+      if (typeof text!=='string' || !text.trim() || text.length>1000 || Array.from(text).length>500) return tools.error('INVALID');
+      const prior=refine && job?.ready ? job : null;
+      const saved=refine && !prior ? validRefinement() : null;
+      const old=job;
+      const released=prior ? Promise.resolve({ok:true,cancelled:true}) : cancel();
+      const b=tx.binding();
+      const next={binding:b,anchor:prior?.anchor??saved?.anchor??{v:history.v,pro:history.pro??{}},sent:false};
+      job=next;clearView();
+      try {
+        if (!(await released).cancelled || !prior && !await tools.release()) {
+          if (current(next)) job=null;
+          return tools.error('RELEASE');
+        }
+        if (!current(next)) return tools.error('STALE');
+        await tx.prepare();
+        if (!current(next)) return tools.error('STALE');
+        const pixels=candidate?.steps?.filter(step=>step.task==='denoise'||step.task==='restore')??[];
+        const mask=pixels.length ? tools.planMask(p,history,epoch) : null;
+        const opts=prior?{priorPlanId:prior.ready.planId}:saved?{refineId:saved.id}:mask?{
+          ...mask,selection:pixels.some(step=>step.params.scope==='selection')?mask.selection:{},
+          featherPx:pixels.some(step=>step.params.scope==='selection')?mask.featherPx:0,
+        }:{};
+        if ((prior || saved) && Number.isInteger(focusStep)) opts.focusStep=focusStep;
+        next.a={...b,v:history.v,pro:history.pro??{}};next.sent=true;
+        const reply=await YJ.call('localPlan',{...next.a,text,candidate:candidate??{},...opts});
+        if (!current(next)) return tools.error('STALE');
+        if (saved) refinement=null;
+        if (reply?.ok!==true) {
+          const failure=tools.checkedError(reply,b);
+          await cancel();return showCopy(failure);
+        }
+        if (!tools.sameBinding(b,reply)) {await cancel();return tools.error('INVALID');}
+        if (reply.status==='ready' && tools.uuid(reply.planId) && comparable(reply.plan)===comparable(candidate)) {
+          next.ready=reply;expire();return reply;
+        }
+        await cancel();
+        return ['clarify','empty','conflict','unsupported'].includes(reply.status) &&
+          Array.isArray(reply.steps) && !reply.steps.length && !Object.hasOwn(reply,'planId') ?
+          reply:tools.error('INVALID');
+      } catch {
+        if (current(next)) {
+          if (!next.sent && old?.sent) void tools.cancelNative(old.binding);
+          await cancel();
+        }
+        return tools.error('INVALID');
+      }
+    }
+    async function startPreview(planId) {
+      const run=job;
+      if (!current(run) || !run?.ready || run.started || applying || run.ready.planId!==planId) return tools.error('STALE');
+      run.started=true;clearTimeout(deadline);
+      try {
+        const {plan}=run.ready, b=run.binding;
+        const reply=await YJ.call('localPreview',{...run.a,planId,plan});
+        if (!current(run)) return tools.error('STALE');
+        if (reply?.ok!==true) {
+          const failure=tools.checkedError(reply,b);
+          if (failure.code==='COPY_REQUIRED') {await cancel();return showCopy(failure);}
+          const markers=failure.details?.autoFaceOverlapPixels && !failure.details.editable?[failure.details]:[];
+          await cancel();if (active() && !job) {diagnostic=markers;faceLayer.show(markers);}
+          return failure;
+        }
+        if (comparable(reply.plan)!==comparable(plan)) throw Error('different plan');
+        const decoded=await tools.checkedPreview(reply,b,plan.steps,planId);
+        if (!current(run)) return tools.error('STALE');
+        preview={...decoded,binding:b,steps:plan.steps,anchor:run.anchor};
+        view.replaceChildren(decoded.beforeImage,decoded.afterImage);view.hidden=false;
+        S.view='dual';S.hold=false;renderHeader();paint();sync();expire();
+        return reply;
+      } catch {
+        if (current(run)) await cancel();
+        return tools.error('INVALID');
+      }
+    }
+    async function region(previewId,rect) {
+      const ticket=preview, seq=++regionSeq;
+      if (!active() || !ticket || ticket.previewId!==previewId || applying || !Array.isArray(rect) ||
+          rect.length!==4 || !rect.every(Number.isInteger)) return tools.error('STALE');
+      const [x,y,w,h]=rect;
+      if (x<0 || y<0 || w<1 || h<1 || w>1024 || h>1024 || x+w>ticket.width || y+h>ticket.height)
+        return tools.error('INVALID');
+      try {
+        const res=await YJ.call('localPreview',{...ticket.binding,previewId,region:rect});
+        if (res?.ok!==true) return tools.checkedError(res,ticket.binding);
+        if (!tools.sameBinding({...ticket.binding,previewId},res) || comparable(res.region)!==comparable(rect)) throw Error('region');
+        const imgs=await Promise.all([tools.image(res.before),tools.image(res.after)]);
+        if (imgs.some(img=>img.naturalWidth!==w || img.naturalHeight!==h)) throw Error('region size');
+        return active() && ticket===preview && seq===regionSeq ? res:tools.error('STALE');
+      } catch {return tools.error('INVALID');}
+    }
+    async function apply(previewId) {
+      if (!active() || applying || !preview || preview.previewId!==previewId) return tools.error('STALE');
+      const ticket=preview;
+      applying=true;clearTimeout(deadline);
+      try {
+        const result=await tx.apply(ticket,()=>{job=null;clearView();});
+        if (!result.ok && active()) {
+          applying=false;
+          await cancel();
+          return showCopy(result);
+        }
+        return result;
+      } finally { applying=false; }
+    }
+    function historySummary() {
+      const r=history.pro?.localResult;
+      return active() && p.idx>0 && r?.version===2 && r.kind==='enhance' &&
+        p.log[p.idx-1]?.pro?.localResult?.resultDigest!==r.resultDigest ?
+        {idx:p.idx,label:history.name,steps:clone(r.steps)}:null;
+    }
+    async function requestUndo() {
+      if (!historySummary() || applying || tx.readOnly()) return {ok:false};
+      if (!(await cancel()).cancelled || !historySummary()) return {ok:false};
+      jump(p.idx-1);return {ok:true};
+    }
+    function drop() {
+      if (!alive) return;
+      void cancel();alive=false;
+      observer.disconnect();split.removeEventListener('input',sync);
+      view.remove();faceLayer.remove();
+    }
+    const refine=(input)=>preparePlan(input,true);
+    const api={context,plan:input=>preferLocalRefinement(input?.text)?refine(input):preparePlan(input,false),
+      preview:startPreview,region,apply,cancel,undo:requestUndo,history:historySummary,
+      showProtection:(show=true)=>{
+        if (active()) faceLayer.show(show?(preview?.details??diagnostic):[]);
+      }};
+    instructionLocal={matches,drop,api};
+    return api;
+  }
+  const preferLocalRefinement = text => /^(?:再?(?:弱|强|轻|重)一点|改成[+−-]?\d+(?:\.\d+)?|和刚才一样|只处理右(?:边|侧|面)那个人)$/.test(
+    String(text??'').normalize('NFKC').replace(/\s+/g,'').replace(/[。!?]+$/,''));
+  function mountLocal(panel,p,top) {
+    const history=st(p), baseIdx=p.idx, projectEpoch=projectGen;
+    const transaction=localTransaction(p,history,baseIdx,projectEpoch,'local');
+    window.LocalTools.mount({
+      p,history,baseIdx,projectEpoch,panel,photoEl:$('photo'),hintEl:$('hint'),isCurrent:transaction.isCurrent,setHint,toast,transaction,
+      view:()=>S.hold?'orig':S.view, restoreView:()=>paint(),
+      exclusive:(label,fn)=>busy(label,async()=>{await flush();return fn();}),
+      showAfter:()=>{S.view='after';S.hold=false;renderHeader();paint();},
+      showOriginal:show=>{if (show || S.view==='orig') {S.view=show?'orig':'after';S.hold=false;renderHeader();paint();}},
+      watermark:()=>!!S.watermark,readOnly:transaction.readOnly,prepare:transaction.prepare,
+      jump:mode=>{S.mode=mode;renderHeader();renderNav();renderPanel(true);paint();},
+      async identify() {await analyzePhoto(p);return localTargetFacts(p);},
+    });
+    panel.scrollTop=top;
+  }
   function renderPanel(resetScroll) {
     ++styleMount;
     if (colorTrial && !colorCurrent(colorTrial)) discardColor(false);
@@ -643,7 +1010,10 @@
     if (guarded || S.mode !== 'extend' || !p || p.missing || p.pending) window.ExtendUI?.leave?.();
     if (guarded || (S.mode !== 'layers' && S.mode !== 'extend') || !p || p.missing || p.pending) setBackdrop('none');
     if (guarded || S.mode !== 'ai' || !p || p.missing || p.pending) window.AIUI?.leave();
+    if (guarded || S.mode !== 'ai' || !p || p.missing || p.pending) clearInstructionLocal();
     if (guarded || S.mode !== 'ai-gen' || !p || p.missing || p.pending) window.AIGenUI?.leave?.();
+    if (S.mode !== 'local' || !p || p.missing || p.pending) window.LocalTools?.leave();
+    syncLocalDamage(p);
     if (S.mode !== 'tether') tetherUI.leave();
     if (S.mode !== 'print') printUI.leave();
     $('printStage').parentElement.classList.toggle('print-mode', S.mode === 'print');
@@ -746,6 +1116,7 @@
       window.AIUI.mount({
         panel, stage: $('stage'), photoEl: $('photo'), p,
         state: clone({ ...st(p), pro: st(p).pro || {} }),
+        local: localInstruction(p,history,mountedIdx,mountedEpoch),
         baseIdx: mountedIdx, history, projectEpoch:mountedEpoch, openCenter:openAICenter,
         analysis: (p.analysis && !p.analysis._compact) ? p.analysis : null,
         analyze: () => analyzePhoto(p),
@@ -774,6 +1145,11 @@
         dirty, toast, geometry: GEOM,
       });
       panel.scrollTop = top;
+      paint();
+      return;
+    }
+    if (S.mode === 'local' && p && !p.missing && !p.pending && window.LocalTools) {
+      mountLocal(panel,p,top);
       paint();
       return;
     }
@@ -827,6 +1203,7 @@
     if(S.mode==='style') return p?'':needPhoto('个人风格');
     if(S.mode==='ai') return p?'':needPhoto('AI 中文指令');
     if(S.mode==='ai-gen') return p?'':needPhoto('生成式修图');
+    if(S.mode==='local') return p?'':needPhoto('本地AI');
     if (S.mode === 'color') return html`${hpNotice(p)}${colorHTML(p)}`;
     if (S.mode === 'filter') return html`${hpNotice(p)}${filterHTML(p)}`;
     if (S.mode === 'history') return historyHTML(p);
@@ -935,7 +1312,16 @@
     const fmtTime = d => pad2(d.getHours()) + ':' + pad2(d.getMinutes());
     return html`<h2>记录</h2>${p?versionsHTML(p):''}
       ${p ? html`<p class="lead">「${p.name}」的编辑步骤。点任意一步回看；回退后再编辑会替换之后的步骤。</p>
-        <ol class="history">${p.log.map((s, j) => html`<li><button type="button" class="step${j === p.idx ? ' on' : ''}${j > p.idx ? ' future' : ''}" data-act="jump" data-n="${j}" data-f="step${j}" ${j === p.idx ? 'aria-current="step"' : ''}><span class="no">${pad2(j + 1)}</span><span>${s.name}</span></button></li>`).reverse()}</ol>`
+        <ol class="history">${p.log.map((s, j) => {
+          const lr = s.pro?.localResult;
+          const showEdgeStrategy = lr?.kind === 'upscale' && lr.engine === 'model' &&
+            lr.algorithm === 'espcn-3x-fp16' && p.log[j - 1]?.pro?.localResult?.resultDigest !== lr.resultDigest;
+          const showSteps=lr?.kind==='enhance' && lr.version===2 && Array.isArray(lr.steps) && lr.steps.length>1 &&
+            p.log[j-1]?.pro?.localResult?.resultDigest!==lr.resultDigest;
+          const stepSummary=showSteps?lr.steps.map(step=>step.task==='adjust'?
+            (step.kind.startsWith('portrait-')?'内置人像调整':'内置调色'):window.LocalTools?.labelFor(step)).filter(Boolean).join(' → '):'';
+          return html`<li><button type="button" class="step${j === p.idx ? ' on' : ''}${j > p.idx ? ' future' : ''}" data-act="jump" data-n="${j}" data-f="step${j}" ${j === p.idx ? 'aria-current="step"' : ''}><span class="no">${pad2(j + 1)}</span><span>${p.localDamage?.has(s) ? '⚠ ' : ''}${s.name}${showEdgeStrategy ? html`<small class="tiny" style="display:block;white-space:normal">透明边缘使用经典插值</small>` : ''}${stepSummary ? html`<small class="tiny" style="display:block;white-space:normal">${stepSummary}</small>` : ''}</span></button></li>`;
+        }).reverse()}</ol>`
         : html`<p class="lead">打开照片后，这里会列出每一步编辑。</p>`}
       <h3>批量同步 · ${S.batches.length}</h3>
       ${S.batches.length ? S.batches.map(b => html`<div class="batch"><div><b>第 ${b.no} 批 · ${b.entries.length} 张 · ${b.label}</b><small title="${b.src}">样片「${b.src}」 · ${fmtTime(b.at)}</small></div>
@@ -1061,6 +1447,7 @@
     const s = st(p);
     const missing = missingBackgrounds.get(imageAsset(s.pro)?.id);
     if (missing) return '背景图「'+clean(missing.name,60)+'」缺失，暂显透明底。请在「图层 → 抠图换底」重新定位或替换。';
+    if (p.localDamage?.has(s)) return '这一步的本地结果文件损坏，可回到之前的步骤继续编辑。';
     const lead = `第 ${p.idx + 1} 步 · ${s.name}`;
     if (S.hold || S.view === 'orig') return `${lead} · 正在查看原图`;
     if (S.view === 'dual') return `${lead} · 左右拖动白线对比`;
@@ -1084,9 +1471,11 @@
     }
   }
 
-  function select(p) {
+  function select(p,save=true) {
     if (!p) return;
     if (S.curId !== p.id) {
+      window.LocalTools?.invalidate();
+      clearInstructionLocal();
       window.AIUI?.leave();
       discardColor(false);
       clearTrial();
@@ -1094,7 +1483,7 @@
       invalidateEffect();
       S.curId = p.id; S.live = null; S.hold = false; $('hint').dataset.err = '';
     }
-    refresh();
+    refresh(save);
     if (p.el) p.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     loadPx(p);
   }
@@ -1147,7 +1536,7 @@
       if (safeRender(u.cv, t, st(p).v)) u.cv.hidden = false;
     }).catch(() => { u.cv.hidden = true; });
   }
-  function syncStrip() {
+  function syncStrip(save = true) {
     const strip = $('strip');
     if (!S.photos.length) {
       setHTML(strip, html`<span class="strip-empty">还没有照片。点「打开照片」导入一张或多张。</span>`);
@@ -1172,7 +1561,7 @@
     for(const k of ['flag','review']) $(k).setAttribute('aria-pressed',String(!!p?.[k]));
     $('tasks').hidden=!D.jobs.length;
     $('tasks').textContent='续做 '+D.jobs.reduce((n,j)=>n+j.rows.filter(x=>!x.done).length,0);
-    dirty();
+    if(save)dirty();
     $('selNone').disabled = !sel.length;
     const ids = new Set(sel.map(q=>q.id));
     printOrder = printOrder.filter(id=>ids.delete(id)).concat([...ids]);
@@ -1778,6 +2167,7 @@
       wide: true,
       title: '同步到所选照片',
       body: html`<p class="lead">把样片「${p.name}」的已选参数复制到下面的照片。每张新增一步记录，之后可在「记录」里整批撤销。</p>
+        ${st(p).pro?.localResult ? html`<p class="tiny">本地处理结果不会同步到其他照片。</p>` : ''}
         <div class="opts">
           ${Object.entries(SYNC).filter(([, g]) => g.items.length).map(([k, g]) => html`<label class="opt"><input type="checkbox" data-group="${k}" ${Q[k] ? 'checked' : ''} ${hasColor ? '' : 'disabled'}><span><b>${g.label}</b><small>${g.items.map(i => NAMES[i]).join('、')}</small></span></label>`)}
           <label class="opt"><input type="checkbox" data-group="portrait" ${pPatch ? '' : 'disabled'}><span><b>人像强度（皮肤 / 轻妆，默认不勾选）</b><small>${pPatch ? portraitSummary(pPatch) : '样片未调整可迁移的人像强度'} · 严禁复制人物编号、皮肤坐标、保护区、局部补丁、裁剪与几何变形</small></span></label>
@@ -2013,11 +2403,12 @@
   function openExport() {
     if (!S.photos.length || D.broken || activeWork) return;
     if (styleTrial) { toast('请先应用或放弃风格预览，再导出。'); return; }
+    window.LocalTools?.cancel();
     const p = photo(), sel = checked();
     const E = {scope:sel.length?'selected':'current',bg:S.bg||null,icc:S.icc,format:S.format,ack:false,only8:false,flatten:false};
     const defaults=S.naming||{};
     const getList=()=>E.scope==='current'?(p?[p]:[]):checked();
-    const issueFor=q=>exportPhotoIssue(q,st(q).pro);
+    const issueFor=q=>exportPhotoIssue(q,st(q).pro,E.format,E.icc);
     const eligiblePhotos=list=>list.filter(q=>!issueFor(q) && (!E.only8 || !FMT.needs8BitConfirmation(q.meta,E.format)));
     const requiresFlatten=list=>E.format==='psd' && list.some(q=>FMT.psdNeedsFlatten(q,st(q)));
     const ackReset=()=>{E.ack=false;E.only8=false;E.flatten=false;};
@@ -2031,6 +2422,7 @@
         <div class="seg" role="radiogroup" aria-label="格式">
           ${FMT.KINDS.map(k=>html`<label class="segbtn"><input type="radio" name="format" value="${k.key}" ${E.format===k.key?'checked':''}><span>${k.label}</span></label>`)}
         </div>
+        <div id="expLocalResults"></div>
         <div id="expNote" class="notice"></div>
         <div class="icc-pick"><label for="expIcc"><b>目标色彩空间</b></label>
           <select id="expIcc" data-f="export-icc" aria-label="导出目标色彩空间">${FMT.ICC_TARGETS.map(t => html`<option value="${t.key}" ${t.key === E.icc ? 'selected' : ''}>${t.label} · ${t.hint}</option>`)}</select></div>
@@ -2075,6 +2467,28 @@
         const ok = d.querySelector('#dlgOk'), bgBox = d.querySelector('#expBgBox');
         const update = () => {
           const list=getList();
+          const containsLocal=list.some(q=>st(q).pro?.localResult);
+          const formatReason=k=>containsLocal?FMT.localExportIssue(k,'srgb'):'';
+          if(formatReason(E.format))E.format='png';
+          if(containsLocal)E.icc='srgb';
+          d.querySelectorAll('[name=format]').forEach(input=>{
+            input.disabled=!!formatReason(input.value);
+            input.checked=input.value===E.format;
+            input.parentElement.title=formatReason(input.value);
+          });
+          const icc=d.querySelector('#expIcc');icc.disabled=containsLocal;icc.value=E.icc;
+          const results=list.flatMap(q=>q.log.slice(0,q.idx+1).flatMap((step,i)=>{
+            const r=step.pro?.localResult;
+            return r && r.resultDigest!==q.log[i-1]?.pro?.localResult?.resultDigest?[r]:[];
+          }));
+          const descriptions=results.map(r=>{
+            const label=window.LocalTools?.labelFor(r);
+            const task=window.LocalTools?.taskLabel(window.LocalTools.resultTask(r),r.scale);
+            return task && label?`${task}（${label}）`:label;
+          }).filter(Boolean);
+          setHTML(d.querySelector('#expLocalResults'),containsLocal?html`<p class="tiny">含本地处理：${descriptions.slice(0,3).join('、')}${descriptions.length>3?' 等 '+descriptions.length+' 项':''}。仅可导出 sRGB PNG 或 JPEG。</p>
+            ${descriptions.length>3?html`<details><summary>查看全部本地处理</summary><ul>${descriptions.map(x=>html`<li>${x}</li>`)}</ul></details>`:''}
+            <p class="tiny">${FMT.localExportIssue('psd','srgb')} ${FMT.localExportIssue('tiff16','srgb')}</p>`:null);
           const namingInputs=['namePrefix','nameSuffix','nameStart','nameDigits'].map(id=>d.querySelector('#'+id));
           E.namingError='';
           try { E.naming=FMT.naming(...namingInputs.map(el=>el.value)); }
@@ -2194,12 +2608,14 @@
       },
     });
   }
-  function exportPhotoIssue(p,pro) {
+  function exportPhotoIssue(p,pro,format,icc) {
     if(!p||p.missing)return '原件缺失，请重新定位后重试。';
     if(p.pending)return '原片尚未载入，请重试载入后再导出。';
     if(FMT.isRawPreview(p.meta))return 'RAW 解码状态未确认，请重新导入原件。';
     if(missingRefFor(pro))return '背景图或换装参考图缺失，请重新定位后重试。';
-    return '';
+    if(pro?.localResult && [...(p.localDamage||[])].some(s=>s.pro?.localResult?.resultDigest===pro.localResult.resultDigest))
+      return '本地结果文件损坏，请回到之前的有效步骤。';
+    return pro?.localResult && format ? FMT.localExportIssue(format,icc) : '';
   }
   const exportPlanForIds = (ids, format, icc) => FMT.exportPlan(ids.map(byId).filter(Boolean), format, icc);
   // 普通 8 位 JPEG/PNG 默认沿用原请求；需确认位深、TIFF16 或非默认空间时显式传 icc。
@@ -2236,6 +2652,7 @@
   // Project snapshots carry edit data, never preview bytes or filesystem permissions.
   const D={ready:false,legacy:false,broken:false,name:'自动保存',key:null,jobs:[],scope:'all',meta:{favorites:[],recent:[]}};
   let saving=null, revision=0,written=0,saveTimer=0,metaWrite=Promise.resolve(),metaOk=true,pause=false,activeWork=null,projectGen=0,pendingTask=null;
+  let savedState=null;
   const hasPro = p=>Object.keys(p||{}).length>0;
   const visible = p=>D.scope==='all'||(D.scope==='edited'?edited(p):D.scope==='star'?p.stars>=4:D.scope==='failed'?p.failed||p.missing:!!p[D.scope]);
   function status(msg,warn=false){
@@ -2322,6 +2739,7 @@
         const n=revision,state=snapshot();
         const req=D.key?{state,key:D.key}:{state};
         const res=await YJ.call('saveProject',req);
+        savedState=state;
         written=n;D.name=res.name||D.name;D.key=res.key||D.key;
       }
       if(D.ready&&!D.legacy&&(D.key||S.photos.length||S.printSettings))status('已自动保存');
@@ -2334,6 +2752,9 @@
       if(activeWork)await activeWork;
       if(S.busy)return false;
       if(!D.legacy&&(!D.ready||D.broken))return false;
+      clearInstructionLocal();
+      window.LocalTools?.invalidate();
+      await window.LocalTools?.wait();
       await tetherUI.disconnect();
       await flush();await metaWrite;return written===revision&&metaOk;
     }catch{return false;}
@@ -2432,21 +2853,23 @@
       return p;
     });
     window.AIUI?.leave();
+    clearInstructionLocal();
+    window.LocalTools?.invalidate();
     projectGen++;
     printUI.leave();tetherUI.reset();printOrder=[];
     backgrounds.clear(); missingBackgrounds.clear();
     for (const a of res.backgrounds || []) backgrounds.set(a.id,a);
     for (const a of res.missingBackgrounds || []) missingBackgrounds.set(a.id,a);
-    D.ready=false;clearTimeout(saveTimer);revision=written=0;
+    D.ready=false;clearTimeout(saveTimer);revision=written=0;savedState=raw??null;
     D.name=res.name||'自动保存';D.key=res.key;D.jobs=state.jobs;
     D.scope=state.scope||'all';$('scope').value=D.scope;
     S.batches=state.batches; S.batches.forEach(b=>b.at=new Date(b.at));batchSeq=S.batches.reduce((n,b)=>Math.max(n,b.no),0);
     S.photos=photos;S.curId=null;S.anchor=null;S.view='after';S.hold=false;S.live=null;
     S.printSettings=state.printSettings||null;S.naming=state.naming||null;S.watermark=state.watermark||null;S.bg=null;previewTarget=null;
-    S.format=FMT.kindOf(state.format).key;S.icc=FMT.ICC_TARGETS.some(t=>t.key===state.icc)?state.icc:'srgb';S.mode=['pro','portrait','layers','extend','ai-gen','quick','color','style','filter','history','watermark','print'].includes(state.mode)?state.mode:'quick';
+    S.format=FMT.kindOf(state.format).key;S.icc=FMT.ICC_TARGETS.some(t=>t.key===state.icc)?state.icc:'srgb';S.mode=['pro','portrait','layers','extend','ai-gen','local','quick','color','style','filter','history','watermark','print'].includes(state.mode)?state.mode:'quick';
     $('strip').replaceChildren();$('base').dataset.id='';$('base').dataset.geometry='';lru.length=0;analysisLru.length=0;
     D.ready=true;D.broken=false;
-    if(photos.length)select(byId(state.curId)||photos[0]);else refresh();
+    if(photos.length)select(byId(state.curId)||photos[0],false);else refresh(false);
     status(photos.length?'已恢复工程':'本机工程');
     if(photos.some(p=>p.pending))loadPending(photo()?[photo().id]:[]);
     if(photos.some(p=>p.missing))toast('部分原件缺失，选中缺失照片后可重新定位。');
@@ -2456,8 +2879,11 @@
   async function switchProject(key){
     discardColor(false);
     window.AIUI?.invalidate();
+    clearInstructionLocal();
     window.AIGenUI?.invalidate();
+    window.LocalTools?.invalidate();
     await busy('正在切换工程…',async()=>{
+      await window.LocalTools?.wait();
       await tetherUI.disconnect();
       await flush();
       const res=key===null?await YJ.call('newProject'):await YJ.call('openProject',key?{key}:{});
@@ -2502,15 +2928,19 @@
             if(!op)return switchProject(recent[+b.dataset.recent].key);
             if(op==='new'||op==='open')return switchProject(op==='new'?null:undefined);
             window.AIUI?.invalidate();
+            clearInstructionLocal();
             window.AIGenUI?.invalidate();
             await busy('保存工程…',async()=>{
               await tetherUI.disconnect();
-              const res=await YJ.call(op,{state:snapshot({portable:op==='portableProject'})}); if(res.cancelled)return;
+              if (stagesWithDamage()) throw Error('工程含损坏的本地结果，请先回到有效步骤。');
+              const state=snapshot({portable:op==='portableProject'});
+              const res=await YJ.call(op,{state}); if(res.cancelled)return;
               if(op==='saveProjectAs'){
+                window.LocalTools?.invalidate();
                 projectGen++;
-                D.ready=true;D.name=res.name;D.key=res.key;written=revision;
+                D.ready=true;D.name=res.name;D.key=res.key;written=revision;savedState=state;
                 printUI.update();
-                if (S.mode === 'ai' || S.mode === 'ai-gen') renderPanel();
+                if (['ai','ai-gen','local'].includes(S.mode)) renderPanel();
                 status('已另存工程');
               }
               toast('已保存 · '+res.name);
@@ -2547,7 +2977,22 @@
   }
   let frameKey='', previewRequest=Promise.resolve();
   function requestPreview(payload,assertCurrent=()=>{}) {
-    const next=previewRequest.then(()=>{assertCurrent();return YJ.call('preview',payload);});
+    const next=previewRequest.then(async()=>{
+      assertCurrent();
+      const p=byId(payload.id), step=p && st(p);
+      const isLocal=step?.pro?.localResult && step.pro.localResult.resultDigest===payload.pro?.localResult?.resultDigest;
+      try {
+        const result=await YJ.call('preview',payload);
+        if (isLocal && p.localDamage?.delete(step) && photo()===p && st(p)===step) syncLocalDamage(p);
+        return result;
+      } catch (e) {
+        if (isLocal && /ASSET_INVALID|(?:本地结果|结果资产|本地处理结果).*(?:损坏|缺失|无效)/i.test(e.message)) {
+          (p.localDamage ||= new Set()).add(step);
+          if (photo()===p && st(p)===step) syncLocalDamage(p);
+        }
+        throw e;
+      }
+    });
     previewRequest=next.catch(()=>{});
     return next;
   }
@@ -2747,7 +3192,7 @@
       const needPending=remaining.map(r=>byId(r.id)).filter(q=>q?.pending).map(q=>q.id);
       if(needPending.length)await loadPending(needPending,halted);
       if(halted())return;
-      const readyRows=isExport?remaining.filter(r=>!exportPhotoIssue(byId(r.id),r.item.pro)):[];
+      const readyRows=isExport?remaining.filter(r=>!exportPhotoIssue(byId(r.id),r.item.pro,job.format,job.icc)):[];
       const plan=isExport?exportPlanForIds(readyRows.map(r=>r.id),job.format,job.icc):null;
       const needsApproval=readyRows.filter(r=>FMT.needs8BitConfirmation(byId(r.id).meta,job.format));
       if(confirmed8!=='skip' && needsApproval.some(r=>!confirmed8?.has(r.id))){
@@ -2779,7 +3224,7 @@
           if(!q||q.missing)throw Error('请重新定位原件');
           if(isExport){
             const req={token:job.token,batch:job.batch,index,item:r.item,format:job.format,...FMT.outputFields(job)};
-            const issue=exportPhotoIssue(q,r.item.pro);
+            const issue=exportPhotoIssue(q,r.item.pro,job.format,job.icc);
             if(issue)throw Error(issue);
             const needsAck=FMT.needs8BitConfirmation(q.meta,job.format);
             if(needsAck&&!(confirmed8 instanceof Set&&confirmed8.has(r.id)))
@@ -3010,7 +3455,9 @@
 
   function openAICenter() {
     window.AIUI?.invalidate();
+    clearInstructionLocal();
     window.AIGenUI?.invalidate();
+    if (S.mode==='ai') renderPanel();
     modal({title:'AI 接入中心',body:html`<div id="aiCenterContent"></div>`,cancel:'关闭',wide:true,
       onOpen:d => window.AICenter.mount(d.querySelector('#aiCenterContent'))});
   }
@@ -3042,7 +3489,7 @@
     'src-info': srcInfo,
     undo, redo,
     view: b => { S.view = b.dataset.v; S.hold = false; renderHeader(); paint(); },
-     mode: b => { if (b.dataset.m !== S.mode) discardColor(false); if (S.mode === 'ai' && b.dataset.m !== 'ai') window.AIUI?.leave(); if (S.mode === 'ai-gen' && b.dataset.m !== 'ai-gen') window.AIGenUI?.leave?.(); S.mode = b.dataset.m; renderHeader(); renderNav(); renderPanel(true); paint(); },
+     mode: b => { if (b.dataset.m !== S.mode) discardColor(false); if (S.mode === 'ai' && b.dataset.m !== 'ai') window.AIUI?.leave(); if (S.mode === 'ai-gen' && b.dataset.m !== 'ai-gen') window.AIGenUI?.leave?.(); S.mode = b.dataset.m; renderHeader(); renderNav(); if(S.mode==='local')b.scrollIntoView({block:'nearest'}); renderPanel(true); paint(); },
     preset: b => applyLook(LOOKS[Number(b.dataset.n)]),
     'lib-apply': b => applyLook(S.lib[Number(b.dataset.n)]),
     'lib-export': b => run(() => exportLook(Number(b.dataset.n)), '配方未导出'),
@@ -3086,7 +3533,10 @@
     if (!b || b.disabled || (dlg.open && !dlg.contains(b))) return;
     if (S.busy || materialTxn || colorTrial?.applying) { e.preventDefault(); return; }
     const fn = ACTS[b.dataset.act];
-    if (fn) fn(b, e);
+    if (fn) {
+      if (!['view','mode','pick','jump','undo','redo'].includes(b.dataset.act)) window.LocalTools?.cancel();
+      fn(b,e);
+    }
   });
 
   function setVal(i, x) {
@@ -3259,9 +3709,9 @@
       const p=photo();
       const selected=printOrder.map(byId).filter(q=>q?.checked);
       const rows=(selected.length?selected:p?[p]:[]).map(q=>({photo:q,issue:q.missing?`「${q.name}」原件缺失，请先重新定位。`
-        :q.pending?`「${q.name}」原件正在载入。`:FMT.isRawPreview(q.meta)?`「${q.name}」RAW 尚未解码。`:''}));
+        :q.pending?`「${q.name}」原件正在载入。`:st(q).pro?.localResult?'含本地处理结果的照片暂不支持印刷预览，请先导出。':FMT.isRawPreview(q.meta)?`「${q.name}」RAW 尚未解码。`:''}));
       return {photo:p,rows,watermark:S.watermark,gen:projectGen,
-        blocked:D.broken?'工程恢复失败，请重新打开工程。':watermarkMissing(S.watermark)?'水印原件缺失，请在「水印」中重新定位。':'',
+        blocked:D.broken?'工程恢复失败，请重新打开工程。':p && st(p).pro?.localResult?'含本地处理结果的照片暂不支持印刷预览，请先导出。':watermarkMissing(S.watermark)?'水印原件缺失，请在「水印」中重新定位。':'',
         item:q=>({id:q.id,v:st(q).v,pro:st(q).pro||{}})};
     },
   });

@@ -81,7 +81,8 @@ enum AIGenImage {
     // Large transient bitmaps must be released between consecutive drafts.
     // Anonymous mappings are zero-filled and returned to the VM at last use,
     // instead of retaining several generations in the heap's large-block cache.
-    private static func surface(_ size: Int) throws -> Data {
+    static func surface(_ size: Int) throws -> Data {
+        guard size >= 0 else { throw tooLarge }
         guard size >= 4*mb else { return Data(count:size) }
         guard let p = mmap(nil,size,PROT_READ | PROT_WRITE,MAP_PRIVATE | MAP_ANON,-1,0),
               p != MAP_FAILED else { throw tooLarge }
@@ -89,7 +90,7 @@ enum AIGenImage {
     }
 
     // Only tightly packed, premultiplied sRGB buffers cross the local editing boundary.
-    private static func raster(_ image: CGImage, _ w: Int, _ h: Int) throws -> Data {
+    static func raster(_ image: CGImage, _ w: Int, _ h: Int) throws -> Data {
         var pixels = try surface(w*h*4)
         try pixels.withUnsafeMutableBytes { p in
             guard let ctx = CGContext(data:p.baseAddress,width:w,height:h,bitsPerComponent:8,
@@ -109,7 +110,7 @@ enum AIGenImage {
         return pixels
     }
 
-    private static func bitmap(_ pixels: Data, _ w: Int, _ h: Int) throws -> CGImage {
+    static func bitmap(_ pixels: Data, _ w: Int, _ h: Int) throws -> CGImage {
         guard pixels.count == w*h*4, let provider = CGDataProvider(data:pixels as CFData),
               let image = CGImage(width:w,height:h,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:w*4,
                                   space:rgb,bitmapInfo:CGBitmapInfo(rawValue:info),provider:provider,
@@ -161,7 +162,10 @@ enum AIGenImage {
 
     // Encode only pixels. No ImageIO property dictionary or metadata-bearing source
     // is copied. Filter 0 makes the actual transparent RGB bytes directly auditable.
-    private static func encodePixels(_ pixels: Data, _ w: Int, _ h: Int, limit: Int) throws -> Data {
+    static func encodePixels(_ pixels: Data, _ w: Int, _ h: Int, limit: Int,
+                             compressionLevel: Int32 = Z_DEFAULT_COMPRESSION, check: () throws -> Void = {}) throws -> Data {
+        guard (1...65500).contains(w), (1...65500).contains(h), w*h<=80_000_000,
+              pixels.count == w*h*4, limit>70 else { throw tooLarge }
         let stride = 4*w+1
         var out = Data(signature)
         chunk("IHDR",word(w)+word(h)+Data([8,6,0,0,0]),into:&out)
@@ -171,7 +175,7 @@ enum AIGenImage {
         out.append(contentsOf:"IDAT".utf8)
         let start = out.count
         var z = z_stream()
-        guard deflateInit_(&z,Z_DEFAULT_COMPRESSION,ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw bad }
+        guard deflateInit_(&z,compressionLevel,ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw bad }
         defer { deflateEnd(&z) }
         let capacity = min(limit-70,Int(compressBound(UInt(stride*h))))
         let prefix = out
@@ -186,8 +190,13 @@ enum AIGenImage {
                 let p = raw.bindMemory(to:UInt8.self)
                 try row.withUnsafeMutableBufferPointer { b in
                     for y in 0..<h {
+                        try check()
                         for x in 0..<w {
                             let i = 4*(y*w+x), j = 4*x+1, a = Int(p[i+3])
+                            if a == 255 {
+                                b[j] = p[i]; b[j+1] = p[i+1]; b[j+2] = p[i+2]; b[j+3] = 255
+                                continue
+                            }
                             b[j+3] = UInt8(a)
                             for c in 0..<3 {
                                 guard p[i+c] <= a else { throw bad }
@@ -712,18 +721,19 @@ extension AIGenImage {
 }
 
 extension AIGenImage {
-    private struct Mask {
+    struct Mask {
         let w, h: Int
         var bytes: Data
 
         init(_ w: Int, _ h: Int) throws {
+            guard (1...65500).contains(w), (1...65500).contains(h), w*h<=80_000_000 else { throw tooLarge }
             self.w = w
             self.h = h
             bytes = try surface(w*h)
         }
 
-        // All coordinates are quantized once. q <= 2^21, so signed dot and
-        // cross products fit in Int64. Their squares can require 86 bits.
+        // All coordinates are quantized once. q < 2^24, so signed dot and
+        // cross products fit in Int64. Their squares can require up to 98 bits.
         private static func q(_ t: Double, _ n: Int) -> Int64 {
             Int64((t * Double(256*n)).rounded(.toNearestOrAwayFromZero))
         }
@@ -846,7 +856,7 @@ extension AIGenImage {
         }
     }
 
-    private static func faceBoxes(_ image: CGImage) throws -> [CGRect] {
+    static func faceBoxes(_ image: CGImage) throws -> [CGRect] {
         // PortraitVision.analyze intentionally degrades to [] on failure for local
         // editing. Generation needs a separate throwing request, even on cache hits.
         do {
@@ -866,7 +876,7 @@ extension AIGenImage {
     // First solve the vertical 1-D problem, then take the lower envelope of
     // horizontal parabolas. Include one virtual locked row/column on each side.
     // O(W*H) time, one UInt16 plane plus O(W) scratch and a small weight LUT.
-    private struct Blend {
+    struct Blend {
         let distance: [UInt16]
         let weights: [Double]
 

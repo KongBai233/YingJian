@@ -1531,3 +1531,28 @@ struct LayerPlan {
         return target
     }
 }
+
+extension LayerPlan {
+    func localLocks(_ image:Raster, analysis:PortraitAnalysis) throws -> (EditMask?,[CGRect],[CGRect]) {
+        guard !portrait.deforms, expand == nil else { throw LocalRaster.unsupported }
+        var marks = protection.marks + portrait.localFreeze
+        for repair in repairs { marks += repair.protect }
+        var boxes = [CGRect](), automatic = [CGRect]()
+        var labels = Set(analysis.faces.map(\.label))
+        for person in portrait.people where person.enabled {
+            if person.manual {
+                guard person.label.utf8.count<=10, let box = person.box, box.maxX<=1,box.maxY<=1,
+                      labels.insert(person.label).inserted else { throw LocalRaster.unsupported }
+                boxes.append(box)
+            } else {
+                guard labels.contains(person.label) else { throw LocalRaster.unsupported }
+                if let box = person.box { automatic.append(box) }
+            }
+        }
+        for layer in layers where layer.source.hasPrefix("face:") {
+            guard labels.contains(String(layer.source.dropFirst(5))) else { throw LocalRaster.unsupported }
+        }
+        guard repairs.allSatisfy({ $0.allowFaces.isSubset(of:labels) }) else { throw LocalRaster.unsupported }
+        return (try EditMask.lock(image,marks),boxes,automatic)
+    }
+}

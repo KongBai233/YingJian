@@ -53,3 +53,26 @@ struct Color {
         }
     }
 }
+
+extension Color {
+    // Apply only the requested displacement to the already developed frame.
+    // Contrast and saturation are gains, not additive offsets.
+    init(localFrom from:[Int], to:[Int]) throws {
+        _ = try Color(from)
+        _ = try Color(to)
+        func change(_ i:Int)->Double { Double(to[i]-from[i]) }
+        func ratio(_ i:Int) throws -> Double {
+            if from[i] == to[i] { return 1 }
+            guard from[i] != -100 else { throw LocalRaster.unsupported }
+            return Double(100+to[i])/Double(100+from[i])
+        }
+        bias = change(0)*0.89
+        contrast = try ratio(5)
+        saturation = try ratio(2)
+        gain = exp2(change(9)/50)
+        warm = change(1)*0.55
+        tint = 0
+        highlights = change(6)
+        shadows = change(7)
+    }
+}

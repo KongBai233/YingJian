@@ -1019,23 +1019,33 @@ private struct Harmonic {
     }
 
     mutating func solve(iterations: Int) {
+        solve(iterations:iterations,check:{})
+    }
+
+    mutating func solve(iterations: Int, check: () throws -> Void) rethrows {
+        try check()
         var holes = [Int]()
         for i in values.indices {
+            if i%16384 == 0 { try check() }
             if values[i].w == 0 { holes.append(i) }
             else { values[i] /= values[i].w }
         }
         if holes.isEmpty { return }
         var coarse = Harmonic(width:(width+1)/2,height:(height+1)/2)
         for y in 0..<height {
+            if y%32 == 0 { try check() }
             for x in 0..<width { coarse.values[(y/2)*coarse.width+x/2] += values[y*width+x] }
         }
-        coarse.solve(iterations:iterations)
-        for i in holes {
+        try coarse.solve(iterations:iterations,check:check)
+        for (j,i) in holes.enumerated() {
+            if j%16384 == 0 { try check() }
             let p = coarse.at(Float(i%width)*0.5-0.25,Float(i/width)*0.5-0.25)
             values[i] = RGBA(p.x,p.y,p.z,1)
         }
         for _ in 0..<iterations {
-            for i in holes {
+            try check()
+            for (j,i) in holes.enumerated() {
+                if j%16384 == 0 { try check() }
                 let x = i%width
                 let a = values[x==0 ? i : i-1]+values[x+1==width ? i : i+1]
                 let b = values[i<width ? i : i-width]+values[i+width>=values.count ? i : i+width]
@@ -1056,3 +1066,261 @@ private struct Harmonic {
     }
 }
 
+
+extension PortraitStage {
+    var localFreeze: [Brush] { freeze }
+    var deforms: Bool { !strokes.isEmpty || people.contains { $0.enabled && $0.reshape } }
+}
+
+extension Repair {
+    static func local(
+        _ source: LocalPixels, write: Data, forbidden: Data, bounds: CGRect, check: LocalCheck,
+        trace: ((Int, RGBA) -> Void)? = nil
+    ) throws -> (Int, Int) -> RGB {
+        let w = source.width
+        let h = source.height
+        let margin = max(6, min(160, (Int(max(bounds.width, bounds.height)) - 1) / 3))
+        let l = max(0, Int(bounds.minX) - margin)
+        let r = min(w, Int(bounds.maxX) + margin)
+        let t = max(0, Int(bounds.minY) - margin)
+        let b = min(h, Int(bounds.maxY) + margin)
+        let stride = max(1, (max(r - l, b - t) + 767) / 768)
+        let cols = (r - l + stride - 1) / stride
+        var grid = Harmonic(width: cols, height: (b - t + stride - 1) / stride)
+        var samples = [(Int, Int, RGB)]()
+        var jumps = [(Double, Double, RGB, RGB)]()
+        var offsets = [[(Int, Int)]](repeating: [], count: 3)
+        var plane = [(Double, Double, Double)?](repeating: nil, count: 3)
+        var edge: (Double, Double, RGB, RGB)?
+        let width = Int(bounds.width)
+        let height = Int(bounds.height)
+        let x0 = Int(bounds.minX)
+        let y0 = Int(bounds.minY)
+        // Store only the occupied span of each row, with O(1) random access for blending.
+        var rows = [(start: Int, end: Int, base: Int)](repeating: (width + x0, x0, 0), count: height)
+        var grains = [RGB]()
+        var output = [SIMD4<UInt8>]()
+        var fallback = false
+        try check()
+        try source.rgba.withUnsafeBytes { raw in
+            try forbidden.withUnsafeBytes { mask in
+                try write.withUnsafeBytes { edit in
+                    let p = raw.bindMemory(to: UInt8.self)
+                    let d = mask.bindMemory(to: UInt8.self)
+                    let e = edit.bindMemory(to: UInt8.self)
+                    @inline(__always) func donor(_ i: Int) -> RGB? {
+                        guard d[i] == 0, e[i] == 0, p[4 * i + 3] == 255 else { return nil }
+                        let q = RGB(Float(p[4 * i]), Float(p[4 * i + 1]), Float(p[4 * i + 2]))
+                        trace?(i, RGBA(q.x, q.y, q.z, 255) / 255)
+                        return q
+                    }
+                    func read(_ x: Int, _ y: Int) -> RGB? {
+                        guard x >= l, x < r, y >= t, y < b else { return nil }
+                        return donor(y * w + x)
+                    }
+                    // Reservoir sampling bounds the fit and period search independently of image size.
+                    var seed: UInt32 = 7103
+                    var count = 0
+                    for y in t..<b {
+                        if y % 8 == 0 { try check() }
+                        var prev: RGB?
+                        for x in l..<r {
+                            if x % 8192 == 0 { try check() }
+                            let i = y * w + x
+                            if e[i] != 0 {
+                                rows[y - y0].start = min(rows[y - y0].start, x)
+                                rows[y - y0].end = x + 1
+                            }
+                            guard let q = read(x, y) else {
+                                prev = nil
+                                continue
+                            }
+                            grid.values[(y - t) / stride * cols + (x - l) / stride] += RGBA(q.x, q.y, q.z, 255) / 255
+                            if grains.count < 4096, x >= 2, x + 2 < w, y >= 2, y + 2 < h,
+                                e[i - 2] > 0 || e[i + 2] > 0 || e[i - 2 * w] > 0 || e[i + 2 * w] > 0,
+                                let a = donor(i - 1), let z = donor(i + 1), let u = donor(i - w), let v = donor(i + w)
+                            {
+                                let g = q / 255 - (a / 255 + z / 255 + u / 255 + v / 255) * 0.25
+                                if g.max() < 0.053 && g.min() > -0.053 { grains.append(g) }
+                            }
+                            if let a = prev, jumps.count < 4096, max((q - a).max(), (a - q).max()) > 40 {
+                                jumps.append((Double(x), Double(y), a, q))
+                            }
+                            prev = q
+                            count += 1
+                            if count <= 2048 {
+                                samples.append((x, y, q))
+                            } else {
+                                seed = seed &* 1_664_525 &+ 1_013_904_223
+                                let j = Int((UInt64(seed) * UInt64(count)) >> 32)
+                                if j < 2048 { samples[j] = (x, y, q) }
+                            }
+                        }
+                    }
+                    guard count > 0 else { throw LocalRaster.noContext }
+                    // Continue a single straight transition only if both sides agree with the samples.
+                    if jumps.count >= 12 && jumps.count < 4096 {
+                        let n = Double(jumps.count)
+                        let mx = jumps.reduce(0) { $0 + $1.0 } / n
+                        let my = jumps.reduce(0) { $0 + $1.1 } / n
+                        var yy = 0.0
+                        var xy = 0.0
+                        for (x, y, _, _) in jumps {
+                            yy += (y - my) * (y - my)
+                            xy += (x - mx) * (y - my)
+                        }
+                        if yy > 0 {
+                            let m = xy / yy
+                            let k = mx - m * my
+                            let a = jumps[0].2
+                            let z = jumps[0].3
+                            if jumps.allSatisfy({ abs($0.0 - m * $0.1 - k) < 0.65 })
+                                && samples.allSatisfy({ x, y, q in
+                                    let delta = q - (Double(x) + 0.5 >= m * Double(y) + k ? z : a)
+                                    return max(delta.max(), (-delta).max()) < 3
+                                })
+                            {
+                                edge = (m, k, a, z)
+                            }
+                        }
+                    }
+                    let n = Double(samples.count)
+                    let mx = Double(samples.reduce(0) { $0 + $1.0 }) / n
+                    let my = Double(samples.reduce(0) { $0 + $1.1 }) / n
+                    // A smooth plane takes precedence over short accidental repeats.
+                    for c in 0..<3 where edge == nil {
+                        let mz = samples.reduce(0) { $0 + Double($1.2[c]) } / n
+                        var xx = 0.0
+                        var xy = 0.0
+                        var yy = 0.0
+                        var xz = 0.0
+                        var yz = 0.0
+                        for (x, y, q) in samples {
+                            let u = Double(x) - mx
+                            let v = Double(y) - my
+                            let z = Double(q[c]) - mz
+                            xx += u * u
+                            xy += u * v
+                            yy += v * v
+                            xz += u * z
+                            yz += v * z
+                        }
+                        let det = xx * yy - xy * xy
+                        if det > 0 && n >= 24 {
+                            let a = (xz * yy - yz * xy) / det
+                            let beta = (yz * xx - xz * xy) / det
+                            let k = mz - a * mx - beta * my
+                            if samples.allSatisfy({ x, y, q in
+                                abs(Double(q[c]) - a * Double(x) - beta * Double(y) - k) < 1.6
+                            }) {
+                                plane[c] = (a, beta, k)
+                                continue
+                            }
+                        }
+                        // A slowly varying photo also matches its immediate neighbour.
+                        // Require exact repetition or a lower error than that one-pixel baseline.
+                        for axis in 0...1 {
+                            var adjacent: Float = 0
+                            for dist in 1..<(1 + min(128, (axis == 0 ? r - l : b - t) / 2)) {
+                                if dist % 8 == 1 { try check() }
+                                let dx = axis == 0 ? dist : 0
+                                let dy = axis == 1 ? dist : 0
+                                var hits = 0
+                                var loss: Float = 0
+                                for (x, y, q) in samples {
+                                    if let other = read(x + dx, y + dy) {
+                                        hits += 1
+                                        loss += abs(other[c] - q[c])
+                                        if loss > Float(samples.count) * 0.25 { break }
+                                    }
+                                }
+                                if dist == 1 && hits > 0 { adjacent = loss / Float(hits) }
+                                if hits >= max(32, samples.count / 5), loss <= Float(hits) * 0.25,
+                                    loss == 0 || (dist > 1 && loss < Float(hits) * adjacent)
+                                {
+                                    offsets[c].append((dx, dy))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if edge == nil && plane.allSatisfy({ $0 == nil }) && offsets.allSatisfy({ $0.isEmpty }) {
+                        try grid.solve(iterations: 12, check: check)
+                        fallback = true
+                        return
+                    }
+                    var size = 0
+                    for j in rows.indices {
+                        rows[j].base = size
+                        size += max(0, rows[j].end - rows[j].start)
+                    }
+                    try LocalRaster.budget(w * h * 22 + 128 * 1024 * 1024 + size * 4 + height * 24)
+                    output = [SIMD4<UInt8>](repeating: .zero, count: size)
+                    var solved = false
+                    for y in y0..<(y0 + height) {
+                        try check()
+                        let row = rows[y - y0]
+                        guard row.start < row.end else { continue }
+                        for x in row.start..<row.end {
+                            if x % 512 == 0 { try check() }
+                            guard e[y * w + x] != 0 else { continue }
+                            var color = RGB.zero
+                            if let (m, k, a, z) = edge {
+                                color = Double(x) + 0.5 >= m * Double(y) + k ? z : a
+                            } else {
+                                for c in 0..<3 {
+                                    if let (a, beta, k) = plane[c] {
+                                        color[c] = Float(a * Double(x) + beta * Double(y) + k)
+                                        continue
+                                    }
+                                    var found = false
+                                    search: for (dx, dy) in offsets[c] {
+                                        for j in 1...min(128, max(r - l, b - t) / max(dx, dy)) {
+                                            if let q = read(x - dx * j, y - dy * j) ?? read(x + dx * j, y + dy * j) {
+                                                color[c] = q[c]
+                                                found = true
+                                                break search
+                                            }
+                                        }
+                                    }
+                                    if !found {
+                                        if !solved {
+                                            try grid.solve(iterations: 12, check: check)
+                                            solved = true
+                                        }
+                                        color[c] =
+                                            grid.at(
+                                                (Float(x - l) + 0.5) / Float(stride) - 0.5,
+                                                (Float(y - t) + 0.5) / Float(stride) - 0.5)[c] * 255
+                                    }
+                                }
+                            }
+                            var value = SIMD4<UInt8>.zero
+                            for c in 0..<3 { value[c] = UInt8(clamping: Int(color[c].rounded(.toNearestOrEven))) }
+                            output[row.base + x - row.start] = value
+                        }
+                    }
+                }
+            }
+        }
+        if fallback {
+            // Keep the original float precision through alpha and feather blending.
+            return { x, y in
+                let u = (Float(x - l) + 0.5) / Float(stride) - 0.5
+                let v = (Float(y - t) + 0.5) / Float(stride) - 0.5
+                var fill = grid.at(u, v)
+                if !grains.isEmpty {
+                    var hash = UInt32(y * w + x) &* 0x9e37_79b9
+                    hash ^= hash >> 16
+                    fill += grains[Int(hash) % grains.count] * 0.56
+                }
+                return clamp(fill)
+            }
+        }
+        return { x, y in
+            let row = rows[y - y0]
+            let q = output[row.base + x - row.start]
+            return RGB(Float(q.x), Float(q.y), Float(q.z)) / 255
+        }
+    }
+}
