@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 private enum WorkerIdentity {
-    static let hostID = "local.yingjian.editor.stage8b3"
+    static let hostID = "local.yingjian.editor.stage9b1"
     static let sandboxKey = "com.apple.security.app-sandbox"
 
     static func enclosingHost() -> URL? {

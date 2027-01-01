@@ -43,6 +43,10 @@ enum Pro {
         return try Cutout(raw).asset
     }
 
+    static func stickers(_ pro: Any?) throws -> [StickerItem] {
+        try StickerRender.parseList((pro as? Object)?["stickers"])
+    }
+
     static func isCutoutTransparent(_ pro: Any?) -> Bool {
         guard let raw = (pro as? Object)?["cutout"], let cut = try? Cutout(raw) else { return false }
         return cut.enabled && cut.transparent
@@ -215,8 +219,9 @@ private struct Adjustments {
         let keys: Set<String> = ["whites","blacks","vibrance","texture","clarity","sharpen",
             "lumaNoise","chromaNoise","dehaze","grain","vignette","curves","hsl","lut",
             "turn","flipX","flipY","angle","tiltX","tiltY","crop",
-            "portrait","protect","liquify","retouchLayers","cutout","expand","outfit","psdLayers"]
+            "portrait","protect","liquify","retouchLayers","cutout","expand","outfit","psdLayers","stickers"]
         guard keys.isSuperset(of: obj.keys) else { throw Failure("含有无法识别的专业调整参数。") }
+        try StickerRender.validate(obj["stickers"])
         func scale(_ key: String, positive: Bool = false) throws -> Float {
             Float(try number(obj[key] ?? 0, positive ? 0...100 : -100...100, key)) / 100
         }

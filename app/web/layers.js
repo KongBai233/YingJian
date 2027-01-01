@@ -22,7 +22,7 @@
 
   function remember(p) {
     if (!locals.has(p)) locals.set(p,{tab:'layers',expanded:{},id:null,tool:'',brush:40,
-      showStrokes:true,backdrop:'checker',edge:28,showEdge:true});
+      showStrokes:true,backdrop:'checker',edge:28,showEdge:true,sticker:{id:null}});
     return locals.get(p);
   }
   const list = input => Array.isArray(input) ? input : [];
@@ -53,6 +53,8 @@
   }
   function switchTab(s,id) {
     if (s.local.tab===id) return;
+    s.stickers?.destroy();s.stickers=null;
+    s.local.sticker.id=null;
     s.local.tab=id;s.local.tool='';s.render();
   }
   function toggleTool(s,id) {
@@ -446,6 +448,11 @@
     const {fitOverlay,stroke,toolActive}=U(), g=fitOverlay(s);
     if (!g) return;
     const L=s.local;
+    if (L.tab==='stickers') {
+      toolActive(s,false);
+      s.stickers?.sync();
+      return;
+    }
     const model=L.tab==='cutout'?cutout(s.pro):mask(current(s));
     const allowed=L.tab==='cutout'?model.enabled:current(s)?.kind==='adjust';
     const show=L.tab==='cutout'?L.showEdge:L.showStrokes;
@@ -461,7 +468,7 @@
     pointer(s,{
       start:(_display,pt)=>{
         const tool=s.local.tool;
-        if (!tool || !pt || s.backgroundBusy || s.ctx.broken?.()) return null;
+        if (s.local.tab==='stickers'||!tool || !pt || s.backgroundBusy || s.ctx.broken?.()) return null;
         const cutting=tool.startsWith('cut-');
         if (cutting && !cutout(s.pro).enabled || !cutting && current(s)?.kind!=='adjust') return null;
         const g={tool,r:(cutting?s.local.edge:s.local.brush)/1000,pts:[pt]};
@@ -503,13 +510,24 @@
       if (s.local.tool.startsWith('mask-')) s.local.tool='';
     }
     const tabs=group();tabs.classList.add('s3-tabs');
-    tabs.append(btn('layer-tab-stack','局部图层',()=>switchTab(s,'layers'),s.local.tab==='layers'),
-      btn('layer-tab-cutout','抠图换底',()=>switchTab(s,'cutout'),s.local.tab==='cutout'));
+    tabs.append(btn('layer-tab-stack','局部图层',()=>switchTab(s,'layers'),s.local.tab==='layers',!!s.ctx.restricted),
+      btn('layer-tab-cutout','抠图换底',()=>switchTab(s,'cutout'),s.local.tab==='cutout',!!s.ctx.restricted),
+      btn('layer-tab-stickers','贴纸',()=>switchTab(s,'stickers'),s.local.tab==='stickers'));
     root.append(tabs);
-    s.backgroundInfo=el('div','s3-bg-host');
-    root.append(s.backgroundInfo);
-    backgroundChanged();
-    if (s.local.tab==='cutout') cutoutPanel(root,s);else { psdSource(root,s);showLayers(root,s); }
+    if (s.ctx.restricted) root.append(note(s.ctx.restricted,true));
+    if (s.local.tab==='stickers') {
+      const host=el('section','s3-sticker-panel');
+      host.setAttribute('aria-label','贴纸图层');
+      root.append(host);
+      s.stickers ||= window.StickersUI.create({...s.ctx.stickers,photoEl:s.ctx.photoEl,
+        pro:s.base,selection:s.local.sticker,toast:s.ctx.toast});
+      s.stickers.render(host);
+    } else {
+      s.backgroundInfo=el('div','s3-bg-host');
+      root.append(s.backgroundInfo);
+      backgroundChanged();
+      if (s.local.tab==='cutout') cutoutPanel(root,s);else { psdSource(root,s);showLayers(root,s); }
+    }
     const local=s.pro.localResult, localLabel=window.LocalTools?.labelFor(local);
     if (localLabel) {
       const result=el('details','yj-local-result-row');
@@ -527,7 +545,7 @@
     }
     restoreFocus(panel,key,top);
     setBackdrop(s);
-    s.draw();
+    s.draw();s.stickers?.sync();
   }
   function requestAnalysis(s,retry=false) {
     if (retry) { s.analysisError=null;s.render(); }
@@ -537,15 +555,21 @@
   function mount(ctx) {
     const previous=active, same=!!previous && previous.ctx.p===ctx.p;
     if (previous) {
+      previous.stickers?.destroy();
       U().stop(previous);
-      if (!same && previous.local) { previous.local.tool='';previous.ctx.setBackdrop?.('none'); }
+      if (!same && previous.local) {
+        previous.local.tool='';previous.local.sticker.id=null;previous.ctx.setBackdrop?.('none');
+      }
     }
     const p=ctx.p;
     const s=active={ctx,alive:true,base:ctx.state?.pro||{},local:p?remember(p):null,
       backdropApplied:same?previous.backdropApplied:'none'};
     if (ctx.initialCutout && s.local) s.local.tab='cutout';
+    if (ctx.restricted || ctx.initialSticker) s.local.tab='stickers';
+    if (ctx.initialSticker) s.local.sticker.id=ctx.initialSticker;
+    if (!window.StickersUI.list(s.base).some(item=>item.id===s.local.sticker.id)) s.local.sticker.id=null;
     s.pro=s.base;s.render=()=>render(s);s.draw=()=>paint(s);
-    if (p && !p.missing && !p.pending) {
+    if (p && !p.missing && !p.pending && !ctx.restricted) {
       const observed=U().analysisOf(s);
       if (observed && (!observed.id || observed.id===p.id)) s.analysis=observed;
       s.overlay=U().makeOverlay(s);
@@ -553,16 +577,20 @@
       U().bindKeys(s,()=>{s.local.tool='';s.render();});
     }
     s.render();
-    if (s.overlay && !s.analysis) requestAnalysis(s);
+    if (s.overlay && !s.analysis && s.local.tab!=='stickers') requestAnalysis(s);
   }
   function leave() {
     if (!active) return;
-    if (active.local) active.local.tool='';
+    if (active.local) {active.local.tool='';active.local.sticker.id=null;}
+    active.stickers?.destroy();
     active.ctx.setBackdrop?.('none');
     U().stop(active);
     active=null;
   }
-  function painted() { active?.draw(); }
+  function painted() {
+    active?.draw();
+    active?.stickers?.sync();
+  }
 
   window.LayersUI=Object.freeze({mount,painted,leave,backgroundChanged});
 })();

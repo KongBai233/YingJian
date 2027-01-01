@@ -5,15 +5,15 @@
 	<key>CFBundleExecutable</key>
 	<string>YJInference</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.yingjian.editor.stage8b3.inference</string>
+	<string>local.yingjian.editor.stage9b1.inference</string>
 	<key>CFBundleName</key>
 	<string>YJInference</string>
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.8.2</string>
+	<string>0.9.0</string>
 	<key>CFBundleVersion</key>
-	<string>17</string>
+	<string>20</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>XPCService</key>

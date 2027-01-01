@@ -15,7 +15,7 @@ private enum WorkerFailure: String, Error {
 // Core ML chooses a system temporary URL. Reserve an app-specific source basename
 // so both the returned result and a compiler interrupted before return are reclaimable.
 final class InferenceWorkspace {
-    private static let prefix = "local.yingjian.editor.stage8b3.inference"
+    private static let prefix = "local.yingjian.editor.stage9b1.inference"
     private let temporary: URL
     private let directory: URL
     private let lock: Int32

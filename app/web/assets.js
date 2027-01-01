@@ -1,7 +1,7 @@
 /* 影简 · 本地素材中心 */
 'use strict';
 (() => {
-  const kinds = {recipe:'配方',cube:'色表',background:'背景',reference:'换装参考'};
+  const kinds = {recipe:'配方',cube:'色表',background:'背景',reference:'换装参考',sticker:'贴纸'};
   const licenses = {unknown:'未知',own:'自制',cc0:'CC0',commercial:'已购商用',noncommercial:'仅非商用'};
   const statuses = {ready:'可用',missing:'缺失',changed:'文件已变更',invalid:'格式无效',unsafe:'位置不可用'};
   const filterNames = {all:'全部',favorite:'收藏',invalid:'失效',duplicate:'重复'};
@@ -10,7 +10,7 @@
   async function op(name, input) {
     const res = await window.YJ.call(name,input);
     if (res?.cancelled) return res;
-    if (res?.ok !== true) throw Error(res?.message || '本地素材操作失败，请重试。');
+    if (res?.ok !== true) throw Object.assign(Error(res?.message || '本地素材操作失败，请重试。'),{code:res?.code});
     return res;
   }
   function el(tag,text,attrs={}) {
@@ -32,7 +32,7 @@
     return node;
   }
   let active;
-  function open({kind='all',consume,applyReady=true,blockReason,onClose}={}) {
+  function open({kind='all',consume,applyReady=true,blockReason,onClose,replaceSticker=false}={}) {
     if (active?.open) return;
     const dlg = active = el('dialog','',{id:'materialsDlg','aria-labelledby':'materialTitle',class:'materials-dlg'});
     const caption = el('h2','本地素材中心',{id:'materialTitle'});
@@ -51,7 +51,7 @@
     const live = () => dlg.open && active === dlg;
     const state = {kind,rootId:'all',query:'',filter:'all',offset:0,limit:48};
     let roots = [], revision = 0, timer, busy = false, scanId, observer, finished = false, closeNotified = false;
-    let thumbnailQueue = Promise.resolve();
+    let thumbnailQueue = Promise.resolve(), afterClose;
     const lockable = [];
     const managed = node => { lockable.push(node);return node; };
     const dismiss = button('关闭',() => dlg.close());
@@ -74,7 +74,14 @@
       clearTimeout(timer);
       timer = setTimeout(reset,150);
     };
-    const category = select('新目录素材类型',{auto:'自动分类',...kinds},kind === 'all' ? 'auto' : kind,()=>{});
+    const categoryNote=el('p','',{class:'materials-info'});
+    const explainCategory = () => {
+      categoryNote.textContent = category.value==='auto'?'自动分类会把 PNG 归入「背景」。要作为贴纸，请选「贴纸」。':
+        category.value==='sticker'?'贴纸目录仅索引本机单帧透明 PNG。':'';
+      categoryNote.hidden = !categoryNote.textContent;
+    };
+    const category = select('新目录素材类型',{auto:'自动分类',...kinds},kind === 'all' ? 'auto' : kind,explainCategory);
+    explainCategory();
     const filter = select('筛选素材',filterNames,'all',value => {state.filter=value;reset();});
     const root = select('素材目录',{all:'所有目录'},'all',value => {state.rootId=value;reset();});
     const changeScan = (name, params) => async () => {
@@ -202,11 +209,12 @@
       selectedRow?.querySelector('.materials-pick')?.setAttribute('aria-pressed','false');
       selectedRow = card;
       card.querySelector('.materials-pick').setAttribute('aria-pressed','true');
-      const preview = el('div','',{class:'materials-detail-image'});
+      const preview = el('div','',{class:'materials-detail-image','data-kind':item.kind});
       if (slot.firstElementChild) preview.append(slot.firstElementChild.cloneNode());
       else preview.textContent = kinds[item.kind];
       const source = roots.find(root => root.rootId === item.rootId);
       const facts = [kinds[item.kind],statuses[item.status],item.width ? `${item.width} × ${item.height}` : '',`${item.size} 字节`].filter(Boolean);
+      if (item.kind==='sticker' && item.status==='ready') facts.push('含透明');
       if (source) facts.push(source.label);
       detail.replaceChildren(el('h3',item.label),preview,el('p',facts.join(' · '),{class:'materials-info'}));
       const actions = el('div','',{class:'materials-bar materials-detail-actions'});
@@ -217,8 +225,14 @@
       if (item.status !== 'ready') actions.append(button('重新定位…',mutate('正在重新定位素材…',()=>op('materialRelocate',sel(item)))));
       actions.append(button('移除索引…',() => remove(item.label,sel(item))));
       const choose = (label,intent) => {
-        const node = button(label,mutate('正在核对素材…',async () => {
-          if (await consume?.(sel(item),intent) === false) return;
+        const node = button(label,mutate(item.kind==='sticker'?'正在清理并添加贴纸…':'正在核对素材…',async () => {
+          const outcome = await consume?.(sel(item),intent);
+          if (outcome === false) return;
+          if (typeof outcome === 'function') {
+            afterClose = outcome;
+            dlg.close();
+            return;
+          }
           if (intent !== 'import' && live()) { finished = true;dlg.close(); }
           else if (live()) status.textContent = '已导入我的配方。';
         }));
@@ -227,14 +241,16 @@
         actions.append(node);
       };
       if (item.status === 'ready') {
-        choose({recipe:'预览配方',cube:'预览色表',background:'用作换底背景',reference:'用作换装参考'}[item.kind],'apply');
+        choose({recipe:'预览配方',cube:'预览色表',background:'用作换底背景',reference:'用作换装参考',sticker:replaceSticker?'替换为这张':'添加到照片'}[item.kind],'apply');
         if (item.kind === 'recipe') choose('导入我的配方','import');
       }
       detail.append(actions);
       const unavailable = blockReason?.(item.kind);
       if (unavailable) detail.append(el('p',unavailable,{class:'materials-info'}));
       const note = {background:'换底会保存去除元数据的背景副本，源文件保留。',
-        reference:'参考只用于本次生成，不写入工程。生成发送前仍需逐次确认。'}[item.kind];
+        reference:'参考只用于本次生成，不写入工程。生成发送前仍需逐次确认。',
+        sticker:item.status==='ready'?'添加时会把去除元数据的副本存进工程，源文件不会被改动。':
+          '已添加到照片的贴纸不受影响，工程里保存的是清理后的副本。'}[item.kind];
       if (note) detail.append(el('p',note,{class:'materials-info'}));
       if (item.license === 'unknown' || item.license === 'noncommercial')
         detail.append(el('p','用于商业作品前，请确认素材来源和授权。',{class:'materials-info'}));
@@ -265,7 +281,7 @@
         if (state.offset > 0 && state.offset >= result.total) { reset();return; }
         roots = result.roots;
         rootControls();
-        tabs.replaceChildren(...Object.entries({...(!kind || kind === 'all' ? {all:'全部'} : {}),...kinds}).map(([id,text]) => {
+        tabs.replaceChildren(...Object.entries({...(!kind || kind === 'all' ? {all:'全部'} : {}),...(replaceSticker ? {sticker:kinds.sticker} : kinds)}).map(([id,text]) => {
           const n = result.counts[id];
           const b = button(Number.isInteger(n) ? `${text} ${n}` : text,() => {state.kind=id;reset();});
           b.classList.toggle('on',state.kind === id);
@@ -284,7 +300,13 @@
           const cards = result.items.map(item => row(item,rev));
           grid.append(...cards);
           (cards.find(card => card.dataset.id === selectedId) || cards[0]).select();
-        } else grid.append(el('p',roots.length ? '没有符合条件的素材。' : '尚未添加目录。请选择要建立索引的本地目录。'));
+        } else {
+          const empty=state.kind==='sticker'?
+            (roots.some(root=>root.category==='sticker')?'没有符合条件的透明 PNG。可在「失效」筛选查看不可用条目。':
+              '还没有可用贴纸。请选择「贴纸」并添加存放透明 PNG 的本机文件夹。'):
+            (roots.length?'没有符合条件的素材。':'尚未添加目录。请选择要建立索引的本地目录。');
+          grid.append(el('p',empty));
+        }
         const previous = button('上一页',() => {state.offset -= state.limit;void load();});
         const next = button('下一页',() => {state.offset += state.limit;void load();});
         previous.disabled = state.offset <= 0;
@@ -298,7 +320,7 @@
       }
     }
     dlg.append(titleRow,el('p','目录只读，收藏和许可备注仅保存在本机索引。',{class:'materials-info'}),
-      tabs,controls,rootsHost,status,content,footer);
+      tabs,controls,categoryNote,rootsHost,status,content,footer);
     dlg.onkeydown = event => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();search.focus();
@@ -311,6 +333,7 @@
       dlg.remove();
       if (trigger?.isConnected) trigger.focus();
       if (!closeNotified) { closeNotified = true;onClose?.(finished); }
+      afterClose?.();
     };
     document.body.append(dlg);
     dlg.showModal();

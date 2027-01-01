@@ -7,9 +7,9 @@ enum Operation: String {
     var isLocal:Bool { rawValue.hasPrefix("local") }
     var invalidatesLocal:Bool {
         changesProject || [.saveProject,.open,.relink,.relinkBackground,.importBackground,
-            .materialBackground,.aiApplyImage,.tetherTrigger].contains(self)
+            .materialBackground,.materialSticker,.aiApplyImage,.tetherTrigger].contains(self)
     }
-    case colorPreview, checkColorState, materialLook, materialBackground, materialFinish
+    case colorPreview, checkColorState, materialLook, materialBackground, materialSticker, materialFinish
     case materialReference, materialDiscardReference, materialAdd, materialRefresh, materialCancel
     case materialList, materialThumbnail, materialUpdate, materialRelocate, materialRelocateRoot, materialRemove
     var isStudio:Bool { self == .colorPreview || self == .checkColorState || rawValue.hasPrefix("material") }
@@ -126,6 +126,10 @@ final class Service {
         didSet { if background == nil { backgroundTimer?.cancel(); backgroundTimer = nil } }
     }
     private var backgroundTimer:DispatchSourceTimer?
+    private var sticker: StickerReceipt? {
+        didSet { if sticker == nil { stickerTimer?.cancel(); stickerTimer = nil } }
+    }
+    private var stickerTimer:DispatchSourceTimer?
     private let stylesStateLock = NSLock()
     private var stylesRevision: StyleProfiles.Revision?
     // ExportJobs prunes receipts on init. Validate the root before even listing exports.
@@ -154,7 +158,7 @@ final class Service {
     func perform(_ op: Operation, data: Object, urls: [URL], selection:UUID? = nil,
                  localEpoch:UUID? = nil, removalConfirmed:Bool = false) throws -> Object {
         if op.isLocal {
-            if op != .localCancel && background != nil { return LocalFailure.response(LocalFailure.busy,data:data) }
+            if op != .localCancel && (background != nil || sticker != nil) { return LocalFailure.response(LocalFailure.busy,data:data) }
             return local.perform(op,data:data,urls:urls,confirmed:removalConfirmed,expected:localEpoch)
         }
         if op.invalidatesLocal { local.invalidate() }
@@ -177,11 +181,12 @@ final class Service {
         if op.changesProject {
             references.clear()
             rollbackBackground()
+            rollbackSticker()
             ai.cancelAll()
             try tether.stop()
         }
-        if background != nil, [.saveProject,.relink,.relinkBackground].contains(op) {
-            throw Failure("请先完成或取消本次换底。")
+        if (background != nil || sticker != nil), [.saveProject,.relink,.relinkBackground].contains(op) {
+            throw Failure(sticker != nil ? "请先完成或取消本次贴纸添加。" : "请先完成或取消本次换底。")
         }
         try Stage4Data.validate(home, create: true)
         for url in urls {
@@ -1082,7 +1087,7 @@ private enum Studio {
     static func failure(_ error:Error) -> Object {
         let e = error as? AIError ?? .invalid
         switch e.code {
-        case "INVALID","UNSAFE","LIMIT","MISSING","CHANGED","STALE","PRECISION","READ_ONLY","BUSY","STORAGE","RENDER":
+        case "INVALID","UNSAFE","LIMIT","MISSING","CHANGED","STALE","PRECISION","READ_ONLY","BUSY","STORAGE","RENDER","COPY_REQUIRED","ASSET_INVALID":
             return AIError.payload(e)
         case "CANCELLED": return ["cancelled":true]
         case "TOO_LARGE": return AIError.payload(limit)
@@ -1165,6 +1170,15 @@ private struct BackgroundReceipt {
     let asset:Object
 }
 
+private struct StickerReceipt {
+    let id = UUID()
+    let expires = DispatchTime.now() + .seconds(120)
+    let origin:ImageOrigin
+    let selection:MaterialSelection
+    let asset:Object
+    let createdFile:Bool
+}
+
 private extension Service {
     func studioOrigin(_ binding:ImageBinding, pro:Object = [:], watermark:Any? = nil) throws -> ImageOrigin {
         do { try projects.checkColorAccess() }
@@ -1184,8 +1198,20 @@ private extension Service {
         background = nil
     }
 
+    func rollbackSticker(_ id:UUID? = nil) {
+        guard let draft = sticker, id == nil || id == draft.id else { return }
+        let keepFile = (draft.asset["sha256"] as? String).map { projects.isStickerDigestReferenced($0) } ?? true
+        photos.rollbackMaterialSticker(draft.asset,createdFile:draft.createdFile,keepFile:keepFile)
+        sticker = nil
+    }
+
+    func rollbackMaterialReceipt(_ id:UUID) {
+        rollbackBackground(id)
+        rollbackSticker(id)
+    }
+
     func stageBackground(_ d:Object) throws -> Object {
-        guard background == nil else { throw Studio.busy }
+        guard background == nil && sticker == nil else { throw Studio.busy }
         let sel = try MaterialSelection(d,kinds:["background"],bound:true)
         let binding = try ImageBinding(d)
         let old = try studioOrigin(binding)
@@ -1230,6 +1256,66 @@ private extension Service {
         photos.setBackgroundSource(source,id:key)
         background = nil
         return ["ok":true]
+    }
+
+    func stageSticker(_ d:Object) throws -> Object {
+        guard background == nil && sticker == nil else { throw Studio.busy }
+        let sel = try MaterialSelection(d,kinds:["sticker"],bound:true)
+        let binding = try ImageBinding(d)
+        let old = try studioOrigin(binding)
+        if try projects.stickerNeedsCopy() {
+            throw AIError("COPY_REQUIRED","请另存副本保留原工程。旧版 0.3.0–0.8.4 无法编辑含贴纸的新版历史。")
+        }
+        let png = try AIGenImage.materialPNG(bytes:sel.resolve(materials),edge:0)
+        guard try studioOrigin(binding) == old else { throw AIError.stale }
+        let staged:(asset:Object,createdFile:Bool)
+        do {
+            staged = try photos.registerMaterialSticker(png,directory:home.appendingPathComponent("material-stickers",isDirectory:true))
+        } catch let e as AIError { throw e }
+        catch { throw AIError("STORAGE","无法保存清洗后的贴纸副本。") }
+        let draft = StickerReceipt(origin:old,selection:sel,asset:staged.asset,createdFile:staged.createdFile)
+        sticker = draft
+        do {
+            guard try studioOrigin(binding) == old else { throw AIError.stale }
+            let id = draft.id
+            let timer = DispatchSource.makeTimerSource(flags:.strict,queue:photoQueue)
+            timer.schedule(deadline:draft.expires,leeway:.nanoseconds(0))
+            timer.setEventHandler { [weak self] in self?.rollbackSticker(id) }
+            stickerTimer = timer
+            timer.activate()
+            return ["ok":true,"asset":staged.asset,"receipt":id.uuidString]
+        } catch { rollbackSticker(draft.id); throw error }
+    }
+
+    func finishSticker(_ d:Object) throws -> Object {
+        guard Set(d.keys) == Studio.binding.union(["accept","receipt"]) else { throw AIError.invalid }
+        let binding = try ImageBinding(d)
+        let accept = try EditInput.flag(d["accept"])
+        let id = try Studio.uuid(d["receipt"])
+        guard let draft = sticker, draft.id == UUID(uuidString:id), draft.origin.binding == binding
+        else { throw AIError.stale }
+        defer { rollbackSticker(draft.id) }
+        guard accept else { return ["ok":true] }
+        guard draft.expires > .now(), try studioOrigin(binding) == draft.origin else { throw AIError.stale }
+        _ = try draft.selection.resolve(materials)
+        guard let key = draft.asset["id"] as? String, let source = photos.stickerSource(key),
+              let expectedDigest = draft.asset["sha256"] as? String,
+              let width = draft.asset["width"] as? Int, let height = draft.asset["height"] as? Int,
+              source.sha256 == expectedDigest else { throw AIError("ASSET_INVALID","贴纸资产校验失败，请重新选择。") }
+        _ = try photos.verifySticker(source,id:key,width:width,height:height)
+        guard try studioOrigin(binding) == draft.origin, draft.expires > .now() else { throw AIError.stale }
+        photos.setStickerSource(source,id:key)
+        sticker = nil
+        return ["ok":true]
+    }
+
+    func finishMaterial(_ d:Object) throws -> Object {
+        guard Set(d.keys) == Studio.binding.union(["accept","receipt"]) else { throw AIError.invalid }
+        let rawID = try Studio.uuid(d["receipt"])
+        let id = UUID(uuidString:rawID)
+        if let draft = background, draft.id == id { return try finishBackground(d) }
+        if let draft = sticker, draft.id == id { return try finishSticker(d) }
+        throw AIError.stale
     }
 
     func installReference(_ d:Object,_ selection:UUID?) throws -> Object {
@@ -1297,8 +1383,9 @@ private extension Service {
             return try materials.perform(op.rawValue,data:d,urls:[])
         }
         if let draft = background, draft.expires <= .now() { rollbackBackground(draft.id) }
+        if let draft = sticker, draft.expires <= .now() { rollbackSticker(draft.id) }
         try Studio.budget(d)
-        if op == .materialFinish { return try finishBackground(d) }
+        if op == .materialFinish { return try finishMaterial(d) }
         do { try Stage4Data.validate(home,create:true) }
         catch { throw AIError("STORAGE","无法使用独立数据目录。") }
         let result:Object
@@ -1319,11 +1406,13 @@ private extension Service {
             result = ["ok":true,"look":look]
         case .materialReference: result = try installReference(d,selection)
         case .materialBackground: result = try stageBackground(d)
+        case .materialSticker: result = try stageSticker(d)
         default: result = try materials.perform(op.rawValue,data:d,urls:urls)
         }
         do { try Studio.budget(result) }
         catch {
             if op == .materialBackground { rollbackBackground() }
+            if op == .materialSticker { rollbackSticker() }
             if let raw = result["referenceId"] as? String, let id = UUID(uuidString:raw) { references.clear(id:id) }
             throw error
         }
@@ -1338,7 +1427,10 @@ private extension Bridge {
         let abandoned = colorPending
         colorPending = nil
         abandoned?()
-        queue.async(execute:DispatchWorkItem { [service] in service.rollbackBackground() })
+        queue.async(execute:DispatchWorkItem { [service] in
+            service.rollbackBackground()
+            service.rollbackSticker()
+        })
     }
 
     func handleStudio(_ op:Operation,data:Object,window:NSWindow?,reply:@escaping(Object)->Void) {
@@ -1372,7 +1464,7 @@ private extension Bridge {
             guard studioEpoch == epoch, !color || colorRevision == token else { finish(stale); return }
             if color { colorRunning = true }
             let worker = op == .materialCancel ? scanControl : queue
-            let bound = color || op == .materialBackground || op == .materialReference || op == .materialFinish || op == .checkColorState
+            let bound = color || op == .materialBackground || op == .materialSticker || op == .materialReference || op == .materialFinish || op == .checkColorState
             worker.async(execute:DispatchWorkItem { [service] in
                 let value:Object
                 do {
@@ -1383,7 +1475,7 @@ private extension Bridge {
                     let current = self.service === service && (!bound || (self.studioEpoch == epoch && service.ai.epoch == photoEpoch))
                         && (!color || self.colorRevision == token) && (selection.map(service.references.current) ?? true)
                     if !current, let raw = value["receipt"] as? String, let id = UUID(uuidString:raw) {
-                        self.queue.async { service.rollbackBackground(id) }
+                        self.queue.async { service.rollbackMaterialReceipt(id) }
                     }
                     if !current, let raw = value["referenceId"] as? String, let id = UUID(uuidString:raw) {
                         service.references.clear(id:id)

@@ -537,14 +537,38 @@ final class Photos {
     }
     private var pendingMaterial: PendingMaterial?
     private var backgroundCache: [(id: String, sha256: String, image: CGImage)] = []
+    private struct PendingSticker {
+        let asset: Object
+        let url: URL
+        let home, directory, file: stat
+        let createdFile: Bool
+    }
+    private var stickers = [String: ProjectSource]()
+    private var pendingSticker: PendingSticker?
+    private var stickerCache: [(id: String, sha256: String, image: CGImage)] = []
 
     func backgroundSource(_ id: String) -> ProjectSource? { backgrounds[id] }
+    func stickerSource(_ id: String) -> ProjectSource? { stickers[id] }
 
     func replaceBackgroundSources(_ sources: [String: ProjectSource]) {
         pendingGeneration = nil
         pendingMaterial = nil
         backgrounds = sources
         backgroundCache.removeAll()
+    }
+
+    func replaceStickerSources(_ sources: [String: ProjectSource]) {
+        pendingSticker = nil
+        stickers = sources
+        stickerCache.removeAll()
+    }
+
+    func setStickerSource(_ source: ProjectSource, id: String) {
+        if pendingSticker?.asset["id"] as? String == id {
+            pendingSticker = nil
+        }
+        stickers[id] = source
+        stickerCache.removeAll { $0.id == id }
     }
 
     func setBackgroundSource(_ source: ProjectSource, id: String) {
@@ -586,8 +610,8 @@ final class Photos {
             a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_mode == b.st_mode && a.st_uid == b.st_uid
         }
 
-        static func access<T>(_ target: URL, create: Bool, operation: (MaterialFolder) throws -> T) throws -> T {
-            let name = "material-backgrounds"
+        static func access<T>(_ target: URL, expectedName: String = "material-backgrounds", create: Bool, operation: (MaterialFolder) throws -> T) throws -> T {
+            let name = expectedName
             guard target.isFileURL, (target.host ?? "").isEmpty, target.lastPathComponent == name,
                   !target.pathComponents.contains(".."), !target.path.utf8.contains(0) else { throw unsafe }
             let path = target.path
@@ -684,6 +708,148 @@ final class Photos {
             installed = true
             return file
         }
+
+        func publishContentAddressed(_ png: AIGenPNG, digest: String) throws -> (file: stat, createdFile: Bool) {
+            let leaf = digest + ".png"
+            var existing = stat()
+            if fstatat(fd, leaf, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+                let bytes: Data
+                do { bytes = try read(leaf, existing) }
+                catch { throw AIError("ASSET_INVALID", "清洗后的贴纸资产受损或被替换，已停止操作。") }
+                guard ProjectDisk.digest(bytes) == digest,
+                      (try? AIGenImage.checkPNG(bytes, width: png.width, height: png.height)) != nil,
+                      matches(leaf, existing) else {
+                    throw AIError("ASSET_INVALID", "清洗后的贴纸资产受损或被替换，已停止操作。")
+                }
+                return (existing, false)
+            }
+            guard errno == ENOENT else { throw Self.unsafe }
+            return (try publish(png, digest: digest, as: leaf), true)
+        }
+    }
+
+    func registerMaterialSticker(_ png: AIGenPNG, directory: URL) throws -> (asset: Object, createdFile: Bool) {
+        let thumb = try AIGenImage.materialThumbnail(png)
+        let name = StickerRender.materialStickerName
+        let id = "st-" + UUID().uuidString.lowercased()
+        let digest = ProjectDisk.digest(png.data)
+        guard stickers[id] == nil, thumb.data.count <= 256 * 1024 else { throw MaterialFolder.storage }
+        let asset: Object = [
+            "id": id, "name": name, "sha256": digest,
+            "width": png.width, "height": png.height,
+            "thumb": dataPrefix + thumb.data.base64EncodedString()
+        ]
+        do {
+            return try MaterialFolder.access(directory, expectedName: "material-stickers", create: true) { folder in
+                let url = folder.url.appendingPathComponent(digest + ".png")
+                let (file, createdFile) = try folder.publishContentAddressed(png, digest: digest)
+                setStickerSource(ProjectSource(url: url, sha256: digest, name: name), id: id)
+                pendingSticker = PendingSticker(
+                    asset: asset, url: url, home: folder.home, directory: folder.directory,
+                    file: file, createdFile: createdFile
+                )
+                return (asset, createdFile)
+            }
+        } catch let e as AIError { throw e }
+        catch { throw MaterialFolder.storage }
+    }
+
+    func rollbackMaterialSticker(_ asset: Object, createdFile: Bool, keepFile: Bool) {
+        guard let p = pendingSticker, NSDictionary(dictionary: p.asset).isEqual(to: asset),
+              let id = p.asset["id"] as? String, let source = stickers[id], source.url == p.url,
+              source.sha256 == p.asset["sha256"] as? String else { return }
+        pendingSticker = nil
+        stickers.removeValue(forKey: id)
+        stickerCache.removeAll { $0.id == id }
+        guard createdFile && p.createdFile && !keepFile,
+              !stickers.contains(where: { $0.key != id && $0.value.url == p.url }),
+              !files.values.contains(where: { $0.url == p.url }) else { return }
+        try? MaterialFolder.access(p.url.deletingLastPathComponent(), expectedName: "material-stickers", create: false) { folder in
+            let leaf = p.url.lastPathComponent
+            guard MaterialFolder.same(folder.home, p.home), MaterialFolder.same(folder.directory, p.directory),
+                  ProjectDisk.digest(try folder.read(leaf, p.file)) == source.sha256,
+                  folder.matches(leaf, p.file) else { return }
+            _ = unlinkat(folder.fd, leaf, 0)
+        }
+    }
+
+    private func stickerOriginal(_ source: ProjectSource, width: Int, height: Int) throws -> Original {
+        let invalid = AIError("ASSET_INVALID", "贴纸资产缺失、损坏或已被替换，已停止操作。")
+        let url = source.url, folder = url.deletingLastPathComponent()
+        let expectedLeaf = source.sha256 + ".png"
+        guard ProjectDisk.isDigest(source.sha256), url.lastPathComponent == expectedLeaf else { throw invalid }
+        let bytes: Data
+        if folder.lastPathComponent == "material-stickers" {
+            do {
+                bytes = try MaterialFolder.access(folder, expectedName: "material-stickers", create: false) { directory in
+                    var st = stat()
+                    guard fstatat(directory.fd, expectedLeaf, &st, AT_SYMLINK_NOFOLLOW) == 0 else { throw invalid }
+                    return try directory.read(expectedLeaf, st)
+                }
+            } catch { throw invalid }
+        } else if folder.lastPathComponent == "stickers" {
+            do { bytes = try ProjectDisk.read(url, limit: 96 * 1024 * 1024) }
+            catch { throw invalid }
+        } else {
+            throw invalid
+        }
+        guard ProjectDisk.digest(bytes) == source.sha256,
+              let original = try? Original(url, auxiliary: true, verifiedBytes: bytes),
+              original.isPNG, original.input.depth == 8, original.input.orientation == .up,
+              original.sha256 == source.sha256, original.width == width, original.height == height else {
+            throw invalid
+        }
+        do {
+            try AIGenImage.checkCanvas(width, height)
+            try AIGenImage.checkPNG(bytes, width: width, height: height)
+        } catch { throw invalid }
+        return original
+    }
+
+    func verifySticker(_ source: ProjectSource, id: String, width: Int, height: Int) throws -> Object {
+        let original = try stickerOriginal(source, width: width, height: height)
+        let thumb = try AIGenImage.materialThumbnail(
+            AIGenPNG(data: original.input.data, width: original.width, height: original.height)
+        ).data
+        return [
+            "id": id,
+            "name": StickerRender.materialStickerName,
+            "sha256": original.sha256,
+            "width": original.width,
+            "height": original.height,
+            "thumb": dataPrefix + thumb.base64EncodedString()
+        ]
+    }
+
+    private func verifiedStickerImages(_ list: [StickerItem]) throws -> [String: CGImage] {
+        guard !list.isEmpty else { return [:] }
+        var resolved = [String: CGImage]()
+        var seen = Set<String>()
+        for item in list {
+            guard seen.insert(item.assetId).inserted else { continue }
+            guard let source = stickers[item.assetId], source.sha256 == item.sha256 else {
+                throw AIError("ASSET_INVALID", "贴纸「\(item.name)」未登记或指纹不符，已停止操作。")
+            }
+            let original = try stickerOriginal(source, width: item.width, height: item.height)
+            if let hit = stickerCache.firstIndex(where: { $0.id == item.assetId && $0.sha256 == item.sha256 }) {
+                let entry = stickerCache.remove(at: hit)
+                stickerCache.append(entry)
+                resolved[item.assetId] = entry.image
+            } else {
+                let decoded = try original.input.decoded()
+                stickerCache.append((item.assetId, item.sha256, decoded))
+                if stickerCache.count > Self.cacheLimit { stickerCache.removeFirst() }
+                resolved[item.assetId] = decoded
+            }
+        }
+        return resolved
+    }
+
+    private func applyStickers(_ image: CGImage, pro: Any?) throws -> CGImage {
+        let list = try Pro.stickers(pro)
+        guard !list.isEmpty else { return image }
+        let assets = try verifiedStickerImages(list)
+        return try StickerRender.apply(image, stickers: list, images: assets)
     }
 
     func registerMaterialBackground(_ png: AIGenPNG, directory: URL) throws -> Object {
@@ -787,7 +953,11 @@ final class Photos {
     func validateReuse(id: String, pro: Any?, watermark: Any? = nil) throws {
         if let raw = pro as? Object, raw["localResult"] != nil {
             let (_,edits) = try localInput(id,verified(id).1,raw)
+            if (raw["localResult"] as? Object)?["lockAsset"] != nil && StickerRender.hasStickers(edits) {
+                throw LocalRaster.unsupported
+            }
             try checkReusedBackground(edits)
+            _ = try verifiedStickerImages(try Pro.stickers(edits))
             _ = try watermarkImage(watermark)
             return
         }
@@ -796,6 +966,7 @@ final class Photos {
         }
         _ = try verified(id).1.document(pro)
         try checkReusedBackground(pro)
+        _ = try verifiedStickerImages(try Pro.stickers(pro))
         _ = try watermarkImage(watermark)
     }
 
@@ -936,6 +1107,7 @@ final class Photos {
     private static func basicOnly(_ raw: Any?) throws -> Bool {
         guard var edits = raw as? Object else { return true }
         edits.removeValue(forKey:"generated")
+        edits.removeValue(forKey:"stickers")
         guard !professional(edits) else { return false }
         return try edits.isEmpty || Pro.preservesLayers(v:Array(repeating:0,count:10),pro:edits)
     }
@@ -1029,12 +1201,15 @@ final class Photos {
         }
         try WatermarkRender.validate(watermark)
         let asset = try watermarkImage(watermark)
+        let stickerList = try Pro.stickers(pro)
+        let stickerAssets = try verifiedStickerImages(stickerList)
         let jpeg = format == "jpeg" && bg != nil
         func payload(_ image: CGImage) throws -> Object {
             try Self.previewPayload(image,composite:format == "psd")
         }
         func composite(_ doc: PSDDocument) throws -> CGImage {
-            let output = try preparedPSD(doc,mark:watermark as? Object,asset:asset)
+            let output = try preparedPSD(doc,mark:watermark as? Object,asset:asset,
+                                         stickers:stickerList,stickerImages:stickerAssets)
             return try PSDCodec.previewComposite(output,output:color.icc)
         }
         // Unsupported layer edits still get a live preview. Only export requires consent to flatten.
@@ -1048,7 +1223,8 @@ final class Photos {
                     image.quantized(space:CGColorSpace(name:color.space)!)
                 return try payload(composite(PSDCodec.flattened(pixels,name:"成片")))
             }
-            let marked = try WatermarkRender.apply(image,watermark:watermark,asset:asset)
+            let withStickers = try StickerRender.apply(image,stickers:stickerList,images:stickerAssets)
+            let marked = try WatermarkRender.apply(withStickers,watermark:watermark,asset:asset)
             return try payload(marked.bitsPerComponent == 8 ? marked :
                                marked.quantized(space:srgb,fill:jpeg ? bg : nil))
         }
@@ -1169,11 +1345,23 @@ final class Photos {
 
     // MARK: Full-size export
 
-    private func preparedPSD(_ doc: PSDDocument, mark: Object?, asset: CGImage?) throws -> PSDDocument {
+    private func preparedPSD(_ doc: PSDDocument, mark: Object?, asset: CGImage?,
+                             stickers stickerList: [StickerItem] = [],
+                             stickerImages: [String: CGImage] = [:]) throws -> PSDDocument {
         var layers = doc.layers
+        let space = doc.icc.flatMap { CGColorSpace(iccData:$0 as CFData) } ?? srgb
+        if !stickerList.isEmpty {
+            guard layers.count + stickerList.count <= 64 else {
+                throw Failure("添加贴纸图层后超过 PSD 的 64 层上限，请减少贴纸数量或改用其他格式。")
+            }
+            let built = try StickerRender.psdLayers(
+                stickers: stickerList, canvasWidth: doc.width, canvasHeight: doc.height,
+                space: space, images: stickerImages, idOffset: layers.count
+            )
+            layers.append(contentsOf: built)
+        }
         if let mark {
             guard layers.count < 64 else { throw Failure("添加水印后超过 PSD 的 64 层上限。") }
-            let space = doc.icc.flatMap { CGColorSpace(iccData:$0 as CFData) } ?? srgb
             let overlay = try WatermarkRender.overlay(width:doc.width,height:doc.height,space:space,
                                                        watermark:mark,asset:asset)
             guard let layer = try PSDCodec.flattened(overlay,name:"水印").layers.first
@@ -1184,8 +1372,10 @@ final class Photos {
         return PSDDocument(width:doc.width,height:doc.height,layers:layers,icc:doc.icc,warnings:[])
     }
 
-    private func encodePSD(_ doc: PSDDocument, color: ExportColor, mark: Object?, asset: CGImage?) throws -> Data {
-        let output = try preparedPSD(doc,mark:mark,asset:asset)
+    private func encodePSD(_ doc: PSDDocument, color: ExportColor, mark: Object?, asset: CGImage?,
+                           stickers stickerList: [StickerItem] = [],
+                           stickerImages: [String: CGImage] = [:]) throws -> Data {
+        let output = try preparedPSD(doc,mark:mark,asset:asset,stickers:stickerList,stickerImages:stickerImages)
         let data = try PSDCodec.encode(output,output:color.icc)
         guard data.count <= 128*1024*1024, try PSDCodec.decode(data).layers.count == output.layers.count
         else { throw Failure("PSD 超出大小限制或写入图层不完整。") }
@@ -1207,7 +1397,8 @@ final class Photos {
                 let base = try preciseBase(original,document:doc,v:item["v"],pro:item["pro"],
                                            output:color.icc,preview:false)
                 if format == .psd { return base }
-                return try WatermarkRender.apply(base,watermark:mark,asset:asset)
+                let withStickers = try applyStickers(base,pro:item["pro"])
+                return try WatermarkRender.apply(withStickers,watermark:mark,asset:asset)
             }
             guard result.width == original.width, result.height == original.height,
                   result.bitsPerComponent == 16, result.colorSpace?.name == color.space
@@ -1238,7 +1429,8 @@ final class Photos {
                                bg: bg, analysis: analysis, bgImage: background, outfitImage: outfit,
                                missingBgFallback: false, preview: false)
                 if format == .psd { return output }
-                return try WatermarkRender.apply(output,watermark:mark,asset:asset)
+                let withStickers = try applyStickers(output,pro:item["pro"])
+                return try WatermarkRender.apply(withStickers,watermark:mark,asset:asset)
             }
         }
         return image
@@ -1302,6 +1494,8 @@ final class Photos {
             let doc = try original.document(item["pro"])
             let mark = options.watermark
             let asset = try watermarkImage(mark)
+            let stickerList = try Pro.stickers(item["pro"])
+            let stickerAssets = try verifiedStickerImages(stickerList)
             func rendered(_ data: Data, _ width: Int, _ height: Int) -> Rendered {
                 let stem = ExportNaming.sourceStem(entry.name)
                 return Rendered(data:data,width:width,height:height,stem:stem,name:entry.name,sha256:entry.sha256)
@@ -1310,12 +1504,14 @@ final class Photos {
                 guard try Pro.preservesLayers(v:item["v"],pro:item["pro"]) else {
                     throw Failure("当前调整无法写成独立 PSD 图层，请撤销相关调整或明确选择合并导出。")
                 }
-                return try rendered(encodePSD(doc,color:color,mark:mark,asset:asset),doc.width,doc.height)
+                return try rendered(encodePSD(doc,color:color,mark:mark,asset:asset,
+                                              stickers:stickerList,stickerImages:stickerAssets),doc.width,doc.height)
             }
             image = try pixels(id, item, original, doc, mark, asset, format, bg, requireBgForTransparent, color)
             if format == .psd {
                 let flat = try PSDCodec.flattened(image,name:"成片")
-                return try rendered(encodePSD(flat,color:color,mark:mark,asset:asset),image.width,image.height)
+                return try rendered(encodePSD(flat,color:color,mark:mark,asset:asset,
+                                              stickers:stickerList,stickerImages:stickerAssets),image.width,image.height)
             }
             return try rendered(format.encode(image),image.width,image.height)
         } catch { throw Failure("\(entry.name) · \(error.localizedDescription)") }
@@ -1423,6 +1619,7 @@ extension Photos {
         let isolated = Photos()
         isolated.setProjectSource(source,id:id)
         isolated.replaceBackgroundSources(backgrounds)
+        isolated.replaceStickerSources(stickers)
         return (isolated,pro)
     }
 
@@ -1488,7 +1685,8 @@ extension Photos {
             let result: CGImage
             if source.input.precision.needs8BitConfirmation {
                 let precise = try preciseBase(source,document:doc,v:v,pro:edits,output:"srgb",preview:false)
-                result = try precise.quantized(space:srgb)
+                let withStickers = try applyStickers(precise,pro:edits)
+                result = try withStickers.quantized(space:srgb)
             } else {
                 var reserved = source.width*source.height*16
                 func auxiliary(_ ref: BackgroundAssetRef, outfit: Bool) throws -> CGImage {
@@ -1505,8 +1703,9 @@ extension Photos {
                 let analysis: PortraitAnalysis? = Pro.needsPortraitAnalysis(edits)
                     ? try analysisForEdit(id,base:max(base.width,base.height) <= 1600 ? base :
                                           source.upright(limit:1600,document:doc),pro:edits) : nil
-                result = try Pro.render(base,v:v,pro:edits,jpeg:false,analysis:analysis,bgImage:bg,
-                                        outfitImage:outfit,missingBgFallback:false,preview:false)
+                let rendered = try Pro.render(base,v:v,pro:edits,jpeg:false,analysis:analysis,bgImage:bg,
+                                              outfitImage:outfit,missingBgFallback:false,preview:false)
+                result = try applyStickers(rendered,pro:edits)
             }
             try AIGenImage.checkCanvas(result.width,result.height)
             return try AIGenImage.clean(result)
@@ -1677,7 +1876,9 @@ extension Photos {
         guard icc == "srgb",format == .png || format == .jpeg else { throw LocalRaster.unsupported }
         let (source,edits) = try localInput(id,original,pro)
         if (pro["localResult"] as? Object)?["lockAsset"] != nil {
-            guard try Pro.preservesLayers(v:v,pro:edits) else { throw LocalRaster.unsupported }
+            guard try Pro.preservesLayers(v:v,pro:edits), !StickerRender.hasStickers(edits) else {
+                throw LocalRaster.unsupported
+            }
         }
         let analysis = try Pro.needsPortraitAnalysis(edits) ? PortraitVision.checked(Self.analysisImage(source)):nil
         var image = try localRender(source,v,edits,analysis)
@@ -1690,6 +1891,7 @@ extension Photos {
             guard let flat = pixels.context.makeImage() else { throw LocalRaster.unsupported }
             image = flat
         }
+        image = try applyStickers(image,pro:edits)
         try WatermarkRender.validate(watermark)
         return try WatermarkRender.apply(image,watermark:watermark,asset:watermarkImage(watermark))
     }

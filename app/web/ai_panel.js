@@ -298,10 +298,26 @@
     return '本地处理';
   }
 
-  function localError(s, reply, fallback) {
+  // 诊断只有对应步骤是划痕修复（restore/scratch）且确有可编辑像素时，才可携带同色接触提示；否则丢弃详情并报分析失败。
+  const LOCAL_ANALYSIS_FAILED = '未能核对保护范围，请重新预览。';
+  function localAdvisoryValid(details, steps) {
+    if (!details || typeof details !== 'object' || !Object.hasOwn(details,'advisory')) return true;
+    const step = Array.isArray(steps) && Number.isSafeInteger(details.step) ? steps[details.step - 1] : null;
+    return details.advisory === 'adjacentContact' && Number.isSafeInteger(details.editable) && details.editable > 0 &&
+      step?.task === 'restore' && step.params?.mode === 'scratch';
+  }
+  function analysisFailed(s) {
+    s.showLocalProtection = undefined;
+    s.localProblem = {status:'unsupported', code:'ANALYSIS_FAILED', message:LOCAL_ANALYSIS_FAILED, details:null, planSteps:null};
+    s.localPreview = null;
+    s.localConfirm = null;
+  }
+  function localError(s, reply, fallback, steps) {
+    const details = reply?.details && typeof reply.details === 'object' && !Array.isArray(reply.details) ? reply.details : null;
+    if (details && !localAdvisoryValid(details,steps)) { analysisFailed(s); return; }
     s.showLocalProtection = undefined;
     s.localProblem = {status:'unsupported', message:typeof reply?.message === 'string' ? reply.message : fallback,
-      details:reply?.details ?? null};
+      details, planSteps:details ? steps : null};
     s.localPreview = null;
     s.localConfirm = null;
   }
@@ -358,9 +374,13 @@
         s.lastDraft = s.localPlan;
       } else if (reply?.ok === true && ['clarify','conflict','unsupported','empty'].includes(reply.status) &&
           Array.isArray(reply.steps) && !reply.steps.length && !reply.planId && !reply.plan) {
-        s.localProblem = reply;
+        // 规划阶段的失败诊断同样只能用本句已核对计划中的划痕步骤来核对提示归属；没有计划步骤即丢弃。
+        const steps = expected?.status === 'ready' ? expected.plan.steps : null;
+        if (reply.details && !localAdvisoryValid(reply.details,steps)) {
+          localError(s,reply,'无法核对本机计划，请重新解析。',steps);
+        } else s.localProblem = {...reply, planSteps: reply.details ? steps : null};
       } else if (reply?.ok === false) {
-        localError(s,reply,'无法核对本机计划，请重新解析。');
+        localError(s,reply,'无法核对本机计划，请重新解析。',expected?.status === 'ready' ? expected.plan.steps : undefined);
       } else {
         localError(s,null,'方案与原句、保护项或人物不符，请重新解析。');
       }
@@ -394,7 +414,7 @@
       s.localControl = {kind:'undo',history,
         label:(draft ? '本次预览尚未应用。放弃预览并' : '') + '撤销「' + history.label + '」？' +
           (items.length > 1 ? '这会撤销同一记录中的全部 ' + items.length + ' 步。' : '')};
-    } else localError(s,null,cancelDenoise ? '当前没有可核对的降噪记录。' : '当前没有可撤销的记录。');
+    } else localError(s,null,cancelDenoise ? '当前没有可核对的降噪记录。' : '当前没有可撤销的记录。',draft?.plan.steps);
     render(s);
   }
 
@@ -469,14 +489,18 @@
       const result = await s.ctx.local.preview(plan.id);
       if (!current(s) || s.localRun !== run || s.localPlan !== plan) { rejectedLate++; return; }
       if (result?.ok === true && LOCAL_ID.test(result.previewId) && result.planId === plan.id &&
-          stablePlan(result.plan) === stablePlan(plan.plan) && validLocalDetails(result.details,plan.plan.steps.length)) {
+          stablePlan(result.plan) === stablePlan(plan.plan) && validLocalDetails(result.details,plan.plan.steps.length) &&
+          result.details.every(d=>localAdvisoryValid(d,plan.plan.steps))) {
         s.localPreview = result;
         s.showLocalProtection = false;
         s.ctx.local.showProtection?.(false);
         s.message = '全部 ' + plan.plan.steps.length + ' 步已预览。';
       } else {
         s.localPlan = null;
-        localError(s,result,'未生成完整预览，请重新解析。');
+        const illegal = result?.ok === true && Array.isArray(result.details) &&
+          !result.details.every(d=>localAdvisoryValid(d,plan.plan.steps));
+        if (illegal) analysisFailed(s);
+        else localError(s,result,'未生成完整预览，请重新解析。',plan.plan.steps);
         s.message = '';
       }
     } catch {
@@ -510,7 +534,7 @@
         s.message = '已应用 ' + plan.plan.steps.length + ' 步，合为一条记录。按 ⌘Z 可撤销。';
       } else {
         s.message = '';
-        localError(s,result,'还不能确认是否已应用。请先核对历史记录。');
+        localError(s,result,'还不能确认是否已应用。请先核对历史记录。',plan.plan.steps);
       }
     } catch {
       if (current(s)) {
@@ -575,6 +599,7 @@
 
   function addLocalDetails(cardNode, details, session, blocked = false) {
     let hasBoxes = false;
+    const steps = blocked ? session.localProblem?.planSteps : session.localPlan?.plan?.steps;
     for (const d of details) {
       if (!Number.isSafeInteger(d?.step) || !Number.isSafeInteger(d.editable)) continue;
       const reasons = [
@@ -598,6 +623,7 @@
       }
       if (d.boxesTruncated === true) reasons.push('画面还有其他保护框');
       if (d.reason === 'noContext') reasons.push('缺少可用参考像素或没有可靠可修复点');
+      if (d.advisory === 'adjacentContact' && localAdvisoryValid(d,steps)) reasons.push('检测到同色接触的划痕与污点融合区域，自动模式无法可靠分离。建议改用「选区」限定目标，或用「保护笔」锁定无需修改的部位。');
       if (reasons.length || d.partial || d.editable === 0) {
         cardNode.append(note('第 ' + d.step + ' 步 · ' + [...reasons,'可处理 ' + d.editable + ' 像素'].join('，'),'warn'));
       }

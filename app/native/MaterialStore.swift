@@ -4,7 +4,7 @@ import ImageIO
 
 final class MaterialStore {
     private enum Kind: String, CaseIterable, Codable {
-        case recipe, cube, background, reference
+        case recipe, cube, background, reference, sticker
 
         static func detect(_ name: String, category: String) -> Kind? {
             let ext = (name as NSString).pathExtension.lowercased()
@@ -12,7 +12,13 @@ final class MaterialStore {
             switch ext {
             case "json": detected = .recipe
             case "cube": detected = .cube
-            case "jpg", "jpeg", "png": detected = category == "reference" ? .reference : .background
+            case "png":
+                if category == "sticker" { detected = .sticker }
+                else if category == "reference" { detected = .reference }
+                else { detected = .background }
+            case "jpg", "jpeg":
+                if category == "sticker" { return nil }
+                detected = category == "reference" ? .reference : .background
             default: return nil
             }
             return category == "auto" || category == detected.rawValue ? detected : nil
@@ -22,7 +28,7 @@ final class MaterialStore {
             switch self {
             case .recipe: return 24 * 1024 * 1024
             case .cube: return 16 * 1024 * 1024
-            case .background, .reference: return 32 * 1024 * 1024
+            case .background, .reference, .sticker: return 32 * 1024 * 1024
             }
         }
     }
@@ -321,7 +327,7 @@ final class MaterialStore {
                   let root = roots[item.rootId], Kind.detect(item.components.last ?? "", category: root.category) == item.kind,
                   ProjectDisk.isDigest(item.digest), (1...Int64(item.kind.limit)).contains(item.stamp.size),
                   (0...8192).contains(item.width), (0...8192).contains(item.height),
-                  (item.width > 0 && item.height > 0) == [.background, .reference].contains(item.kind),
+                  (item.width > 0 && item.height > 0) == [.background, .reference, .sticker].contains(item.kind),
                   item.recipeName.map({ item.kind == .recipe && $0.unicodeScalars.count <= 64 }) ?? (item.kind != .recipe)
             else { throw LocalFile.storage }
         }
@@ -779,9 +785,194 @@ final class MaterialStore {
             let thumbnail = try AIGenImage.materialPNG(bytes: bytes, edge: 192)
             result = Inspection(width: orientation >= 5 ? height : width, height: orientation >= 5 ? width : height,
                                 thumbnail: thumbnail)
+        case .sticker:
+            result = try inspectStickerPNG(bytes)
         }
         try checkpoint()
         return result
+    }
+
+    // IEEE 802.3 CRC-32 matching PNG chunk checksums (pure Swift; no extra framework import).
+    private static let crcTable: [UInt32] = (0..<256).map { index in
+        var c = UInt32(index)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    private static func crc32(_ slice: UnsafeRawBufferPointer) -> UInt32 {
+        var c: UInt32 = 0xFFFF_FFFF
+        for byte in slice {
+            c = crcTable[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+        }
+        return c ^ 0xFFFF_FFFF
+    }
+
+    private static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset]) << 24 | UInt32(data[offset + 1]) << 16 |
+        UInt32(data[offset + 2]) << 8 | UInt32(data[offset + 3])
+    }
+
+    private static func readBE16(_ data: Data, at offset: Int) -> UInt16 {
+        UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+    }
+
+    // Contract §1.2: strict single-frame transparent PNG validation (chunk CRC, no acTL/APNG,
+    // no trailing garbage, header alpha or legal pre-IDAT tRNS, >=1 visible & >=1 translucent pixel).
+    private func inspectStickerPNG(_ bytes: Data) throws -> Inspection {
+        guard (1...33_554_432).contains(bytes.count), bytes.count >= 8 + 12 + 13 + 12 else {
+            throw Self.invalid
+        }
+        let magic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        guard Array(bytes.prefix(8)) == magic else { throw Self.invalid }
+
+        var offset = 8
+        var chunkIndex = 0
+        var width = 0
+        var height = 0
+        var bitDepth: UInt8 = 0
+        var colorType: UInt8 = 0
+        var seenPLTE = false
+        var plteEntries = 0
+        var seenIDAT = false
+        var seenTRNS = false
+        var hasValidTRNS = false
+        var seenIEND = false
+
+        while offset < bytes.count {
+            try checkpoint()
+            guard bytes.count - offset >= 12 else { throw Self.invalid }
+            let length64 = Int64(Self.readBE32(bytes, at: offset))
+            let typeBytes = Array(bytes[(offset + 4)..<(offset + 8)])
+            guard typeBytes.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }) else {
+                throw Self.invalid
+            }
+            let typeName = String(decoding: typeBytes, as: UTF8.self)
+            guard length64 >= 0, Int64(bytes.count - offset - 12) >= length64 else { throw Self.invalid }
+            let length = Int(length64)
+            let dataStart = offset + 8
+            let dataEnd = dataStart + length
+            let expectedCRC = Self.readBE32(bytes, at: dataEnd)
+            let actualCRC = bytes.withUnsafeBytes { raw -> UInt32 in
+                let slice = UnsafeRawBufferPointer(rebasing: raw[(offset + 4)..<dataEnd])
+                return Self.crc32(slice)
+            }
+            guard actualCRC == expectedCRC else { throw Self.invalid }
+
+            if chunkIndex == 0 {
+                guard typeName == "IHDR", length == 13 else { throw Self.invalid }
+                width = Int(Self.readBE32(bytes, at: dataStart))
+                height = Int(Self.readBE32(bytes, at: dataStart + 4))
+                bitDepth = bytes[dataStart + 8]
+                colorType = bytes[dataStart + 9]
+                let compression = bytes[dataStart + 10]
+                let filter = bytes[dataStart + 11]
+                let interlace = bytes[dataStart + 12]
+                guard (1...8192).contains(width), (1...8192).contains(height),
+                      width * height <= 16_000_000,
+                      compression == 0, filter == 0, interlace <= 1,
+                      [0, 2, 3, 4, 6].contains(colorType)
+                else { throw Self.invalid }
+                let validDepths: [UInt8]
+                switch colorType {
+                case 0: validDepths = [1, 2, 4, 8, 16]
+                case 3: validDepths = [1, 2, 4, 8]
+                default: validDepths = [8, 16]
+                }
+                guard validDepths.contains(bitDepth) else { throw Self.invalid }
+            } else if typeName == "IHDR" || typeName == "acTL" {
+                throw Self.invalid
+            } else if typeName == "PLTE" {
+                guard !seenPLTE, !seenIDAT, !seenTRNS, length > 0, length % 3 == 0, length <= 768 else {
+                    throw Self.invalid
+                }
+                seenPLTE = true
+                plteEntries = length / 3
+            } else if typeName == "tRNS" {
+                guard !seenTRNS, !seenIDAT else { throw Self.invalid }
+                seenTRNS = true
+                let maxSample = UInt16((1 << Int(bitDepth)) - 1)
+                switch colorType {
+                case 0:
+                    guard length == 2, Self.readBE16(bytes, at: dataStart) <= maxSample else {
+                        throw Self.invalid
+                    }
+                    hasValidTRNS = true
+                case 2:
+                    guard length == 6,
+                          Self.readBE16(bytes, at: dataStart) <= maxSample,
+                          Self.readBE16(bytes, at: dataStart + 2) <= maxSample,
+                          Self.readBE16(bytes, at: dataStart + 4) <= maxSample else {
+                        throw Self.invalid
+                    }
+                    hasValidTRNS = true
+                case 3:
+                    guard seenPLTE, (1...plteEntries).contains(length),
+                          bytes[dataStart..<dataEnd].contains(where: { $0 < 255 }) else {
+                        throw Self.invalid
+                    }
+                    hasValidTRNS = true
+                default:
+                    throw Self.invalid
+                }
+            } else if typeName == "IDAT" {
+                seenIDAT = true
+            } else if typeName == "IEND" {
+                guard length == 0, seenIDAT, dataEnd + 4 == bytes.count else { throw Self.invalid }
+                seenIEND = true
+            }
+
+            offset = dataEnd + 4
+            chunkIndex += 1
+        }
+        guard seenIEND, offset == bytes.count else { throw Self.invalid }
+        guard colorType == 4 || colorType == 6 || hasValidTRNS else { throw Self.invalid }
+
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, options),
+              let type = CGImageSourceGetType(source) as String?, type == "public.png",
+              CGImageSourceGetCount(source) == 1,
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, options),
+              cg.width == width, cg.height == height
+        else { throw Self.invalid }
+
+        // Decode to 8-bit sRGB premultiplied RGBA and require both visible and translucent pixels.
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { throw Self.invalid }
+        var rgba = Data(count: width * height * 4)
+        var drawn = false
+        rgba.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: cs,
+                                      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue).rawValue)
+            else { return }
+            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            drawn = true
+        }
+        guard drawn else { throw Self.invalid }
+
+        var hasVisible = false
+        var hasTransparent = false
+        try rgba.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                if (y & 255) == 0 { try checkpoint() }
+                let row = y * width * 4
+                for x in 0..<width {
+                    let a = ptr[row + x * 4 + 3]
+                    if a > 0 { hasVisible = true }
+                    if a < 255 { hasTransparent = true }
+                    if hasVisible && hasTransparent { break }
+                }
+                if hasVisible && hasTransparent { break }
+            }
+        }
+        guard hasVisible && hasTransparent else { throw Self.invalid }
+
+        let thumbnail = try AIGenImage.materialPNG(bytes: bytes, edge: 192)
+        return Inspection(width: width, height: height, thumbnail: thumbnail)
     }
 
     private func relocatedComponents(_ url: URL, root: Root) throws -> [String] {
@@ -890,7 +1081,7 @@ final class MaterialStore {
             if filter == "duplicate" && (item.status != .ready || (duplicates[item.digest] ?? 0) < 2) { return false }
             if !query.isEmpty {
                 let labels = [item.label, item.kind.rawValue, item.recipeName ?? "",
-                              [.recipe: "配方", .cube: "色表", .background: "背景", .reference: "换装参考"][item.kind] ?? ""]
+                              [.recipe: "配方", .cube: "色表", .background: "背景", .reference: "换装参考", .sticker: "贴纸"][item.kind] ?? ""]
                 guard labels.contains(where: { Self.searchKey($0).contains(query) }) else { return false }
             }
             counts[item.kind.rawValue, default: 0] += 1

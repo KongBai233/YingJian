@@ -11,7 +11,7 @@ struct Failure: LocalizedError {
 
 // Keep the existing store API. Invalid overrides never fall back to user data.
 enum Stage4Data {
-    private static let invalid = Failure("请为阶段 8 第三批 选择本机独立数据目录，不能使用旧版目录、文件或符号链接。")
+    private static let invalid = Failure("请为阶段 9 第一批 选择本机独立数据目录，不能使用旧版目录、文件或符号链接。")
 
     static func resolve(in support: URL,
                         override: String? = ProcessInfo.processInfo.environment["YJ_DATA_HOME"]) throws -> URL {
@@ -29,17 +29,31 @@ enum Stage4Data {
 
     // Also reject paths supplied by panels or previously saved project references.
     private static let legacy: Set<String> = [
-        "影简", "映简", "影简-stage4", "影简-stage4-b2", "stage4b2", "影简-stage4-b3", "stage4b3",
-        "影简-stage5-b1", "stage5b1", "影简-stage5-b2", "stage5b2", "影简-stage5-b3", "stage5b3",
-        "影简-stage5-b3-compare", "stage5b3compare", "stage5b3-compare",
-        "影简-stage6-b1", "影简-stage6b1", "stage6b1", "影简-stage6-b2", "stage6b2",
-        "影简-stage7-b1", "stage7b1", "影简-stage7-b2", "stage7b2",
-        "影简-stage8-b1", "stage8b1", "影简-stage8-b2", "影简-stage8b2", "stage8b2", "stage8-b2"
+        "影简", "映简",
+        "影简-stage4", "stage4",
+        "影简-stage4-b2", "影简-stage4b2", "stage4b2", "stage4-b2",
+        "影简-stage4-b3", "影简-stage4b3", "stage4b3", "stage4-b3",
+        "影简-stage5-b1", "影简-stage5b1", "stage5b1", "stage5-b1",
+        "影简-stage5-b2", "影简-stage5b2", "stage5b2", "stage5-b2",
+        "影简-stage5-b3", "影简-stage5b3", "stage5b3", "stage5-b3",
+        "影简-stage5-b3-compare", "影简-stage5b3compare", "影简-stage5b3-compare",
+        "stage5b3compare", "stage5b3-compare", "stage5-b3-compare",
+        "影简-stage6-b1", "影简-stage6b1", "stage6b1", "stage6-b1",
+        "影简-stage6-b2", "影简-stage6b2", "stage6b2", "stage6-b2",
+        "影简-stage7-b1", "影简-stage7b1", "stage7b1", "stage7-b1",
+        "影简-stage7-b2", "影简-stage7b2", "stage7b2", "stage7-b2",
+        "影简-stage8-b1", "影简-stage8b1", "stage8b1", "stage8-b1",
+        "影简-stage8-b2", "影简-stage8b2", "stage8b2", "stage8-b2",
+        "影简-stage8-b3", "影简-stage8b3", "stage8b3", "stage8-b3",
+        "影简-stage8-b4", "影简-stage8b4", "stage8b4", "stage8-b4",
+        "影简-stage8-b5", "影简-stage8b5", "stage8b5", "stage8-b5"
     ]
 
     static func excludeLegacy(_ url: URL) throws {
         guard url.isFileURL, !url.pathComponents.contains("..") else { throw invalid }
-        guard url.pathComponents.allSatisfy({ !legacy.contains(Self.fold($0)) }) else { throw invalid }
+        guard url.pathComponents.allSatisfy({
+            !legacy.contains(Self.fold($0).replacingOccurrences(of: "簡", with: "简"))
+        }) else { throw invalid }
     }
 
     static func fold(_ name: String) -> String {
@@ -62,7 +76,7 @@ enum Stage4Data {
         try LocalFile.checkFlags(fd, try LocalFile.info(fd))
         for name in ["looks.json", "looks.lock", "meta.json", "styles.json", "styles.lock",
                      "projects", "exports", "ai", "tether", "materials", "material-backgrounds",
-                     "models", "models.lock", "results"] {
+                     "material-stickers", "models", "models.lock", "results"] {
             var st = stat()
             if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
                 guard errno == ENOENT else { throw invalid }
@@ -141,7 +155,7 @@ func validNumber(_ value: Any?) -> Bool {
 
 final class Looks {
     static func libraryDirectory(in support: URL) -> URL {
-        support.appendingPathComponent("影简-stage8-b3", isDirectory: true)
+        support.appendingPathComponent("影简-stage9-b1", isDirectory: true)
     }
 
     let directory: URL

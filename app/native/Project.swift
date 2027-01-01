@@ -49,6 +49,7 @@ private struct ProjectDocument {
     let photos: [ProjectPhoto]
     let fingerprints: [String: String]
     let backgrounds: [String: BackgroundAssetRef]
+    let stickers: [String: StickerAssetRef]
     // Version 2 carries the immutable result-asset table, even when it is empty.
     let resultAssets: [String: ResultRaster.Info]
     let resultUses: [ProjectStatePrivacy.ResultUse]
@@ -99,13 +100,15 @@ private struct ProjectDocument {
         self.resultUses = uses
         self.identity = identity
         var references = [String: BackgroundAssetRef]()
-        self.state = try ProjectStatePrivacy.localState(state, backgrounds: &references)
+        var stickerRefs = [String: StickerAssetRef]()
+        self.state = try ProjectStatePrivacy.localState(state, backgrounds: &references, stickers: &stickerRefs)
         self.backgrounds = references
+        self.stickers = stickerRefs
         self.fingerprints = fingerprints
     }
 
     init(_ object: Object, version: Int) throws {
-        guard Set(object.keys).isSubset(of: ["identity", "state", "fingerprints", "backgrounds", "resultAssets"]),
+        guard Set(object.keys).isSubset(of: ["identity", "state", "fingerprints", "backgrounds", "resultAssets", "stickers"]),
               let id = object["identity"] as? String, let identity = UUID(uuidString: id),
               let state = object["state"] as? Object, let fingerprints = object["fingerprints"] as? [String: String]
         else { throw Failure("工程清单无效或版本不支持。") }
@@ -125,11 +128,19 @@ private struct ProjectDocument {
             guard let hashes = raw as? [String: String], hashes == backgrounds.mapValues(\.sha256)
             else { throw Failure("工程背景指纹清单与编辑记录不符。") }
         }
+        if let raw = object["stickers"] {
+            guard let hashes = raw as? [String: String], !hashes.isEmpty,
+                  hashes == stickers.mapValues(\.sha256)
+            else { throw AIError("ASSET_INVALID", "工程的贴纸资产表与编辑记录不符，已拒绝。") }
+        } else if !stickers.isEmpty {
+            throw AIError("ASSET_INVALID", "工程的贴纸资产表与编辑记录不符，已拒绝。")
+        }
     }
 
     var object: Object {
         var result: Object = ["identity": identity.uuidString, "state": state, "fingerprints": fingerprints]
         if !backgrounds.isEmpty { result["backgrounds"] = backgrounds.mapValues(\.sha256) }
+        if !stickers.isEmpty { result["stickers"] = stickers.mapValues(\.sha256) }
         if version == 2 { result["resultAssets"] = resultAssets.mapValues(\.object) }
         return result
     }
@@ -224,6 +235,7 @@ private struct ProjectLocation {
     var manifest: URL { portable ? url.appendingPathComponent("project.json") : url }
     var originals: URL { url.appendingPathComponent("originals", isDirectory: true) }
     var backgrounds: URL { url.appendingPathComponent("backgrounds", isDirectory: true) }
+    var stickers: URL { url.appendingPathComponent("stickers", isDirectory: true) }
 
     init(_ input: URL) throws {
         guard input.isFileURL else { throw Failure("请选择本机工程文件或便携工程目录。") }
@@ -254,6 +266,7 @@ private struct ProjectLocation {
         if portable {
             try ProjectDisk.directory(url)
             if try ProjectDisk.exists(originals) { try ProjectDisk.directory(originals) }
+            if try ProjectDisk.exists(stickers) { try ProjectDisk.directory(stickers) }
         }
         let data = try ProjectDisk.read(manifest)
         let decoded = try ProjectDisk.decode(data, formats: [ProjectDisk.projectFormat, ProjectDisk.projectFormat2])
@@ -292,15 +305,22 @@ final class ProjectStore {
     private var active: Active
     // Authorization is session-local and tied to the exact manifest or private snapshot.
     private var writableVersions = [UUID: String]()
+    private var stickerWritable = [UUID: String]()
 
     private var permitsV2: Bool {
         guard let revision = active.manifestDigest ?? active.entryDigest else { return false }
         return writableVersions[active.entry.key] == revision
     }
 
-    private func activate(_ project: Active, permitsV2: Bool) {
-        if permitsV2, let revision = project.manifestDigest ?? project.entryDigest {
-            writableVersions[project.entry.key] = revision
+    private var permitsStickers: Bool {
+        guard let revision = active.manifestDigest ?? active.entryDigest else { return false }
+        return stickerWritable[active.entry.key] == revision
+    }
+
+    private func activate(_ project: Active, permitsV2: Bool, permitsStickers: Bool) {
+        if let revision = project.manifestDigest ?? project.entryDigest {
+            if permitsV2 { writableVersions[project.entry.key] = revision }
+            if permitsStickers { stickerWritable[project.entry.key] = revision }
         }
         active = project
     }
@@ -495,9 +515,11 @@ final class ProjectStore {
         entry.automatic = document
         entry.usedAt = Date().timeIntervalSince1970
         let digest = try writeEntry(entry, index: index, replacing: nil)
-        activate(Active(entry: entry, document: document, entryDigest: digest), permitsV2: true)
+        activate(Active(entry: entry, document: document, entryDigest: digest),
+                 permitsV2: true, permitsStickers: true)
         photos.replaceProjectSources([:], fingerprints: [])
         photos.replaceBackgroundSources([:])
+        photos.replaceStickerSources([:])
         return entry.summary
     }
 
@@ -628,6 +650,7 @@ final class ProjectStore {
         let document = try ProjectDocument(identity: entry.identity, state: state, fingerprints: fingerprints,
                                            keepV2: active.document?.version == 2)
         if document.hasV2Result, !permitsV2 { throw Self.copyRequired }
+        if !document.stickers.isEmpty, !permitsStickers { throw Self.stickerCopyRequired }
         try checkAdvancedSources(document, entry: entry)
         // Ordinary saves may reuse a committed result only on its original photo.
         // New references enter the document only through commitLocal.
@@ -671,6 +694,29 @@ final class ProjectStore {
                 if let path { entry.backgroundLinks[ref.id, default: [:]][ref.sha256] = path }
             }
         }
+        for ref in document.stickers.values.sorted(by: { $0.id < $1.id }) {
+            let prior = active.document?.stickers[ref.id]
+            let imported = photos.stickerSource(ref.id)
+            guard (prior?.sha256 ?? imported?.sha256) == ref.sha256,
+                  prior == nil || prior == ref else {
+                throw AIError("ASSET_INVALID", "贴纸资产未在当前工程登记或指纹不符，已拒绝。")
+            }
+            let candidates: [ProjectSource]
+            if prior != nil {
+                var list = stickerSources(ref, entry: active.entry)
+                if let imported, imported.sha256 == ref.sha256 { list.insert(imported, at: 0) }
+                candidates = list
+            } else {
+                guard let fresh = imported, try isPrivateMaterialSticker(fresh.url, expectedDigest: ref.sha256) else {
+                    throw AIError("ASSET_INVALID", "素材贴纸未在本机清洗资产目录登记，请重新选择。")
+                }
+                candidates = [fresh]
+            }
+            guard let source = candidates.first else {
+                throw AIError("ASSET_INVALID", "贴纸资产缺失，请重新添加。")
+            }
+            _ = try verifyStickerAsset(source, width: ref.width, height: ref.height)
+        }
         return document
     }
 
@@ -682,6 +728,7 @@ final class ProjectStore {
         }
         let document = try prepare(state, entry: &entry)
         let allowV2 = permitsV2 || (active.document == nil && active.entryDigest == nil && entry.location == nil)
+        let allowStickers = permitsStickers || (active.document == nil && active.entryDigest == nil && entry.location == nil)
         entry.version = document.version
         entry.usedAt = Date().timeIntervalSince1970
         if let url = entry.location {
@@ -713,6 +760,7 @@ final class ProjectStore {
                     addedAssets = try copyOriginals(added, document: document, entry: entry, to: location.originals)
                 }
                 try copyBackgrounds(document, into: location, created: &addedAssets, previous: previous)
+                try copyStickers(document, into: location, created: &addedAssets, previous: previous)
             }
             // Commit native links first. Extra link records are harmless if publishing the
             // public manifest fails, and old fingerprints retain their previous links.
@@ -724,14 +772,15 @@ final class ProjectStore {
             if revision != expected { try ProjectDisk.write(bytes, to: location.manifest, replacing: expected) }
             saved = true
             activate(Active(entry: entry, document: document, manifestDigest: revision,
-                            entryDigest: entryDigest), permitsV2: allowV2)
+                            entryDigest: entryDigest), permitsV2: allowV2, permitsStickers: allowStickers)
         } else {
             guard stored?.digest == active.entryDigest else {
                 throw Failure("本机自动保存工程已有其他改动，请重新打开或另存。")
             }
             entry.automatic = document
             let entryDigest = try writeEntry(entry, index: index, replacing: stored?.digest)
-            activate(Active(entry: entry, document: document, entryDigest: entryDigest), permitsV2: allowV2)
+            activate(Active(entry: entry, document: document, entryDigest: entryDigest),
+                     permitsV2: allowV2, permitsStickers: allowStickers)
         }
         photos.setProjectFingerprints(document.orderedFingerprints)
         return entry.summary
@@ -765,6 +814,7 @@ final class ProjectStore {
             _ = try copyOriginals(document.photos, document: document, entry: entry, to: package.originals)
             var copied = [URL]()
             try copyBackgrounds(published, into: package, created: &copied)
+            try copyStickers(published, into: package, created: &copied)
             if let activeResults {
                 try copyResults(document, from: activeResults, into: ResultStore(parent: package.url, strict: false))
             }
@@ -798,10 +848,11 @@ final class ProjectStore {
             throw error
         }
         activate(Active(entry: entry, document: document, manifestDigest: revision,
-                        entryDigest: entryDigest), permitsV2: true)
+                        entryDigest: entryDigest), permitsV2: true, permitsStickers: true)
         photos.replaceProjectSources(registeredSources(document))
         photos.setProjectFingerprints(document.orderedFingerprints)
         photos.replaceBackgroundSources(document.backgrounds.compactMapValues { photos.backgroundSource($0.id) })
+        photos.replaceStickerSources(document.stickers.compactMapValues { photos.stickerSource($0.id) })
         return entry.summary
     }
 
@@ -854,19 +905,25 @@ final class ProjectStore {
         try verifyResults(document, entry: entry)
         let result = previews(document.photos, document: document, entry: entry)
         let backgrounds = restoreBackgrounds(document, entry: entry)
+        let stickers = try restoreStickers(document, entry: entry)
         entry.usedAt = Date().timeIntervalSince1970
         let allowV2 = document.hasV2Result || (manifestDigest ?? entryDigest).map {
             writableVersions[entry.key] == $0
         } == true
+        let allowStickers = !document.stickers.isEmpty || (manifestDigest ?? entryDigest).map {
+            stickerWritable[entry.key] == $0
+        } == true
         let committed = try writeEntry(entry, index: index, replacing: entryDigest)
         activate(Active(entry: entry, document: document, manifestDigest: manifestDigest, entryDigest: committed),
-                 permitsV2: allowV2)
+                 permitsV2: allowV2, permitsStickers: allowStickers)
         photos.replaceProjectSources(result.sources, unavailable: result.unavailable,
                                      fingerprints: document.orderedFingerprints)
         photos.replaceBackgroundSources(backgrounds.sources)
+        photos.replaceStickerSources(stickers.sources)
         var reply = entry.summary
         reply["backgrounds"] = backgrounds.assets
         reply["missingBackgrounds"] = backgrounds.missing
+        reply["stickers"] = stickers.assets
         reply["state"] = document.state
         reply["photos"] = result.photos
         reply["errors"] = result.errors
@@ -977,7 +1034,7 @@ final class ProjectStore {
         var updated = active
         updated.entry = entry
         updated.entryDigest = entryDigest
-        activate(updated, permitsV2: permitsV2)
+        activate(updated, permitsV2: permitsV2, permitsStickers: permitsStickers)
         photos.setProjectSource(source, id: id)
         return ["photo": preview]
     }
@@ -1012,7 +1069,7 @@ final class ProjectStore {
             var next = active
             next.entryDigest = try writeEntry(updated, index: index, replacing: expected)
             next.entry = updated
-            activate(next, permitsV2: permitsV2)
+            activate(next, permitsV2: permitsV2, permitsStickers: permitsStickers)
         }
         photos.setBackgroundSource(source, id: id)
         return ["asset": asset]
@@ -1140,6 +1197,125 @@ final class ProjectStore {
         }
     }
 
+    private func isPrivateMaterialSticker(_ url: URL, expectedDigest: String) throws -> Bool {
+        let parent = url.deletingLastPathComponent()
+        let home = directory.deletingLastPathComponent()
+        let expected = URL(fileURLWithPath: Stage4Data.physical(home), isDirectory: true)
+            .appendingPathComponent("material-stickers", isDirectory: true)
+        let trusted = try LocalFile.openPath(expected)
+        defer { close(trusted) }
+        let found = try LocalFile.openPath(parent)
+        defer { close(found) }
+        let info = try LocalFile.info(trusted)
+        return info.st_uid == geteuid() && info.st_mode & 0o777 == 0o700 &&
+            (try? LocalFile.sameNode(info, LocalFile.info(found))) == true &&
+            url.lastPathComponent == "\(expectedDigest).png"
+    }
+
+    private func verifyStickerAsset(_ source: ProjectSource, width: Int, height: Int) throws -> Data {
+        let invalid = AIError("ASSET_INVALID", "贴纸资产缺失、损坏、未经清洗或内容与工程记录不符，已拒绝。")
+        let bytes: Data
+        do { bytes = try LocalFile.readSelected(source.url, limit: 96 * 1024 * 1024) }
+        catch { throw invalid }
+        guard ProjectDisk.digest(bytes) == source.sha256,
+              (1...8192).contains(width), (1...8192).contains(height),
+              width * height <= 16_000_000,
+              let image = try? MainImage(bytes),
+              image.kind == "png", image.depth == 8, image.orientation == .up,
+              image.width == width, image.height == height else {
+            throw invalid
+        }
+        do {
+            try AIGenImage.checkCanvas(image.width, image.height)
+            try AIGenImage.checkPNG(bytes, width: image.width, height: image.height)
+        } catch {
+            throw invalid
+        }
+        return bytes
+    }
+
+    private func stickerSources(_ ref: StickerAssetRef, entry: ProjectEntry) -> [ProjectSource] {
+        // Portable packages read ONLY from <pkg>/stickers/<sha256>.png (no fallback to home or source dir).
+        if let url = entry.location, url.pathExtension.lowercased() == "yjportable" {
+            guard let location = try? ProjectLocation.registered(url) else { return [] }
+            let file = location.stickers.appendingPathComponent("\(ref.sha256).png")
+            return [ProjectSource(url: file, sha256: ref.sha256, name: ProjectStatePrivacy.materialStickerName)]
+        }
+        let home = directory.deletingLastPathComponent()
+        let file = URL(fileURLWithPath: Stage4Data.physical(home), isDirectory: true)
+            .appendingPathComponent("material-stickers", isDirectory: true)
+            .appendingPathComponent("\(ref.sha256).png")
+        return [ProjectSource(url: file, sha256: ref.sha256, name: ProjectStatePrivacy.materialStickerName)]
+    }
+
+    private func restoreStickers(_ document: ProjectDocument, entry: ProjectEntry) throws
+        -> (assets: [Object], sources: [String: ProjectSource]) {
+        var assets = [Object](), sources = [String: ProjectSource]()
+        for ref in document.stickers.values.sorted(by: { $0.id < $1.id }) {
+            let candidates = stickerSources(ref, entry: entry)
+            guard let source = candidates.first else {
+                throw AIError("ASSET_INVALID", "贴纸资产缺失，无法打开或导出。")
+            }
+            let asset: Object
+            do {
+                asset = try photos.verifySticker(source, id: ref.id, width: ref.width, height: ref.height)
+            } catch let error as AIError where error.code == "ASSET_INVALID" {
+                throw error
+            } catch {
+                throw AIError("ASSET_INVALID", "贴纸资产缺失、损坏或内容与工程记录不符，已拒绝。")
+            }
+            guard asset["sha256"] as? String == ref.sha256,
+                  asset["width"] as? Int == ref.width,
+                  asset["height"] as? Int == ref.height else {
+                throw AIError("ASSET_INVALID", "贴纸资产摘要或尺寸与工程记录不符，已拒绝。")
+            }
+            sources[ref.id] = source
+            assets.append(asset)
+        }
+        return (assets, sources)
+    }
+
+    private func copyStickers(_ document: ProjectDocument, into location: ProjectLocation,
+                              created: inout [URL], previous: ProjectDocument? = nil) throws {
+        guard !document.stickers.isEmpty else { return }
+        try ensureAssetDirectory(location.stickers)
+        let existing = Set(previous?.stickers.values.map(\.sha256) ?? [])
+        let groups = Dictionary(grouping: document.stickers.values, by: \.sha256)
+        for (digest, refs) in groups.sorted(by: { $0.key < $1.key }) {
+            let target = location.stickers.appendingPathComponent("\(digest).png")
+            if try ProjectDisk.exists(target) {
+                try ProjectDisk.regular(target)
+                if existing.contains(digest) { continue }
+                let existingSource = ProjectSource(url: target, sha256: digest,
+                                                   name: ProjectStatePrivacy.materialStickerName)
+                _ = try verifyStickerAsset(existingSource, width: refs[0].width, height: refs[0].height)
+                continue
+            }
+            var copied = false
+            for ref in refs {
+                var candidates = [ProjectSource]()
+                if let current = photos.stickerSource(ref.id), current.sha256 == digest {
+                    candidates.append(current)
+                }
+                candidates += stickerSources(ref, entry: active.entry)
+                var tried = Set<URL>()
+                for source in candidates where tried.insert(source.url).inserted {
+                    guard let bytes = try? verifyStickerAsset(source, width: ref.width, height: ref.height) else {
+                        continue
+                    }
+                    try ProjectDisk.write(bytes, to: target)
+                    created.append(target)
+                    copied = true
+                    break
+                }
+                if copied { break }
+            }
+            guard copied else {
+                throw AIError("ASSET_INVALID", "贴纸资产缺失或内容已变更，无法打包便携工程。")
+            }
+        }
+    }
+
     private func ensureAssetDirectory(_ url: URL) throws {
         if try !ProjectDisk.exists(url) {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
@@ -1217,6 +1393,7 @@ extension ProjectStore {
     fileprivate var homeURL: URL { directory.deletingLastPathComponent() }
 
     private static let copyRequired = AIError("COPY_REQUIRED", "请另存副本保留原工程。旧版 0.8.0/0.8.1 无法编辑新版历史。")
+    private static let stickerCopyRequired = AIError("COPY_REQUIRED", "请另存副本保留原工程。旧版 0.3.0–0.8.4 无法编辑含贴纸的新版历史。")
     private static let lockUnsupported = AIError("UNSUPPORTED", "当前编辑无法传递持久保护，请保留保护或返回较早的历史。")
 
     private func checkLocalProject() throws {
@@ -1233,6 +1410,34 @@ extension ProjectStore {
         try checkLocalProject()
         guard active.document != nil else { throw AIError.stale }
         return !permitsV2
+    }
+
+    func stickerNeedsCopy() throws -> Bool {
+        try checkLocalProject()
+        guard active.document != nil else { throw AIError.stale }
+        return !permitsStickers
+    }
+
+    func isStickerDigestReferenced(_ sha256: String) -> Bool {
+        guard ProjectDisk.isDigest(sha256) else { return false }
+        if active.document?.stickers.values.contains(where: { $0.sha256 == sha256 }) == true {
+            return true
+        }
+        // Fail-safe: return true on any unexpected index read error so shared files are never deleted.
+        let index = URL(fileURLWithPath: Stage4Data.physical(directory), isDirectory: true)
+        guard let found = try? entries(index) else { return true }
+        for item in found.valid {
+            if item.entry.automatic?.stickers.values.contains(where: { $0.sha256 == sha256 }) == true {
+                return true
+            }
+            if let url = item.entry.location,
+               let location = try? ProjectLocation.registered(url),
+               let (doc, _) = try? location.load(),
+               doc.stickers.values.contains(where: { $0.sha256 == sha256 }) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func sameJSON(_ first: Object, _ second: Object) -> Bool {
@@ -1628,7 +1833,7 @@ extension ProjectStore {
             // an interrupted index update, and a committed result is never rolled back.
             let entryDigest = (try? writeEntry(entry, index: index, replacing: stored.digest)) ?? stored.digest
             activate(Active(entry: entry, document: candidate, manifestDigest: revision, entryDigest: entryDigest),
-                     permitsV2: allowV2)
+                     permitsV2: allowV2, permitsStickers: permitsStickers)
         } else {
             entry.automatic = candidate
             let data = try ProjectDisk.encode(entry.object, format: ProjectDisk.appFormat2)
@@ -1636,7 +1841,7 @@ extension ProjectStore {
                                   beforeCommit: check)
             committed = true
             activate(Active(entry: entry, document: candidate, manifestDigest: nil,
-                            entryDigest: ProjectDisk.digest(data)), permitsV2: allowV2)
+                            entryDigest: ProjectDisk.digest(data)), permitsV2: allowV2, permitsStickers: permitsStickers)
         }
         return newIdx
     }

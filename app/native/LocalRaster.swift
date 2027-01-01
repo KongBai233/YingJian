@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import Darwin
+import Dispatch
 
 enum LocalRaster {
     static let noContext = AIError("NO_CONTEXT","没有可用背景，请缩小选区或调整保护范围。")
@@ -171,7 +172,7 @@ enum LocalRaster {
         let candidate: (Int,Int)->C
         if let predict {
             let model = try migan(p,lock.bytes,box,predict,check)
-            if let periodic, let phase = try periodicReference(p,lock.bytes,check,periodic) {
+            if let periodic, let phase = try periodicReference(p,lock.bytes,box,check,periodic) {
                 candidate = { (model($0,$1)+phase($0,$1))*0.5 }
             } else { candidate = model }
         } else {
@@ -651,7 +652,7 @@ extension LocalRaster {
 
     // The same exclusion plane drives CNN sampling and phase fitting.
     // Only the small phase table and two slopes escape the pixel buffers.
-    private static func periodicReference(_ p:LocalPixels,_ forbidden:Data,_ check:LocalCheck,
+    private static func periodicReference(_ p:LocalPixels,_ forbidden:Data,_ box:CGRect,_ check:LocalCheck,
                                           _ report:(Object)->Void) throws -> ((Int,Int)->C)? {
         func skip(_ reason:String)->((Int,Int)->C)? {
             report(["applied":false,"skipReason":reason])
@@ -716,6 +717,35 @@ extension LocalRaster {
                     }
                 }
                 guard loss <= Double(samples*3) else { return skip("poorFit") }
+                // Local hole-collar and 4-side phase consistency gate (legal donors only).
+                let pad = max(px, py)
+                let bx0 = Int(box.minX), by0 = Int(box.minY), bx1 = Int(box.maxX), by1 = Int(box.maxY)
+                let cx0 = max(0, bx0 - pad), cy0 = max(0, by0 - pad)
+                let cx1 = min(w, bx1 + pad), cy1 = min(h, by1 + pad)
+                var collarLoss = 0.0, collarCount = 0
+                var sideLoss = [0.0, 0.0, 0.0, 0.0], sideCount = [0, 0, 0, 0]
+                for y in cy0..<cy1 {
+                    if (y - cy0) % 16 == 0 { try check() }
+                    for x in cx0..<cx1 where ban[y*w+x] == 0 {
+                        let i = (y%py)*px+x%px
+                        let q = read(y*w+x)-(sx*Double(x)+sy*Double(y))
+                        let e = error(q-means[i])
+                        collarLoss += e; collarCount += 1
+                        if x < bx0 { sideLoss[0] += e; sideCount[0] += 1 }
+                        else if x >= bx1 { sideLoss[1] += e; sideCount[1] += 1 }
+                        if y < by0 { sideLoss[2] += e; sideCount[2] += 1 }
+                        else if y >= by1 { sideLoss[3] += e; sideCount[3] += 1 }
+                    }
+                }
+                guard collarCount >= max(64, (px * py) / 2) else { return skip("insufficientSupport") }
+                let globalMAE = loss / Double(samples * 3)
+                let collarMAE = collarLoss / Double(collarCount * 3)
+                guard collarMAE <= max(2.0, globalMAE * 2.5) else { return skip("poorFit") }
+                for s in 0..<4 where sideCount[s] >= 32 {
+                    if sideLoss[s] / Double(sideCount[s] * 3) > max(3.0, globalMAE * 3.5) {
+                        return skip("poorFit")
+                    }
+                }
                 report(["applied":true,"periodX":px,"periodY":py,"support":counts.min()!])
                 return { x,y in means[(y%py)*px+x%px]+sx*Double(x)+sy*Double(y) }
             }
@@ -806,7 +836,9 @@ extension LocalRaster {
                 out = try remove(base,clean,predict,check,periodic:report)
             } else {
                 guard predict == nil else { throw AIError.invalid }
-                let bytes = try enhance(f,p,step,edit,hard,check)
+                var advisory = false
+                let bytes = try enhance(f,p,step,edit,hard,&advisory,check)
+                if advisory { details["advisory"] = "adjacentContact" }
                 guard bytes != p.rgba else { throw noContext }
                 out = LocalOutput(pixels:LocalPixels(width:w,height:h,rgba:bytes),mask:edit,selected:selected,warnings:[])
             }
@@ -828,8 +860,12 @@ extension LocalRaster {
         return LocalStepResult(output:out,details:details,texture:texture)
     }
 
+    @inline(__always) private static func luma709(_ r:Double,_ g:Double,_ b:Double)->Double {
+        0.2126*r+0.7152*g+0.0722*b
+    }
+
     private static func enhance(_ f:LocalFrame,_ p:LocalPixels,_ step:Object,_ edit:Data,
-                                _ hard:Data,_ check:LocalCheck) throws -> Data {
+                                _ hard:Data,_ advisory:inout Bool,_ check:LocalCheck) throws -> Data {
         let w = p.width, h = p.height, n = w*h
         let params = step["params"] as? Object ?? [:]
         let task = step["task"] as? String
@@ -864,186 +900,912 @@ extension LocalRaster {
         let texture = f.keepRules.contains("skinTexture") || (params["preserveTexture"] as? Bool ?? true)
         let edges = f.keepRules.contains("skinTexture") || (params["preserveEdges"] as? Bool ?? true)
         let prefer = params["shadowPolicy"] as? String == "prefer"
-        let radius = mode == "deblur" ? 1:(level>0.75 ? 3:2)
-        let sigma = mode == "deblur" ? 38.0:(edges ? 24+12*level:54)
-        // Integer quarter-luma differences, exact lookup rather than per-tap exp.
-        let range = (0...1020).map { exp(-Double($0*$0)/(32*sigma*sigma)) }
-        let stop = (0...1020).map { exp(-Double($0*$0)/(32*11*11)) }
-        let spatial = (0...18).map { exp(-Double($0)/(radius == 1 ? 2:(radius==3 ? 8:4))) }
         var output = p.rgba
-        try p.rgba.withUnsafeBytes { raw in
-            let b = raw.bindMemory(to:UInt8.self)
-            @inline(__always) func rgb(_ i:Int)->C { C(Double(b[i*4]),Double(b[i*4+1]),Double(b[i*4+2])) }
-            @inline(__always) func light(_ c:C)->Double { (c.x+c.y*2+c.z)*0.25 }
-            var candidates = [UInt8]()
-            // Mark coherent ridges and compact spots before choosing any donors.
-            // Low bits are directional spans, high bits confirm shape.
-            if scratch {
-                guard w>=5,h>=5 else { throw noContext }
-                candidates = [UInt8](repeating:0,count:n)
-                for (stride,along,size,rows,flag) in [(1,w,w,h,UInt8(1)),(w,1,h,w,UInt8(2))] {
-                    for row in 0..<rows {
-                        if row%16 == 0 { try check() }
-                        for x in 1..<size-1 {
-                            let i = row*along+x*stride
-                            guard legal[i]>0,legal[i-stride]>0 else { continue }
-                            let a = rgb(i), u = rgb(i-stride), l = light(a)
-                            guard abs(l-light(u))>=23, a.max()-a.min()<=42 else { continue }
-                            for width in 1...min(13,size-x-1) {
-                                let j = i+width*stride
-                                guard legal[j]>0 else { break }
-                                let v = rgb(j)
-                                if abs(l-light(v))<=14 && abs(v.x-a.x)+abs(v.y-a.y)+abs(v.z-a.z)<55 { continue }
-                                guard (l-light(u))*(l-light(v))>0, abs(l-light(v))>=23,
-                                      abs(light(u)-light(v))<=26 else { break }
-                                let bg = (u+v)/2
-                                guard a.max()-a.min() < (bg.max()-bg.min())*0.85+4 ||
-                                      (a.max()-a.min()<8 && abs(l-light(bg))>95) else { break }
-                                for k in 0..<width { candidates[i+k*stride] |= width<=4 ? flag : flag<<4 }
-                                break
+
+        // Classic denoise-v1: exact Rec.709 Y/C decoupling + strip-based 3x3 patch-NLM luma
+        // and clean-luma-guided chroma filtering, strictly masked by legal[].
+        if task == "denoise" {
+            var yIn = [Float](repeating:0,count:n)
+            var yOut = [Float](repeating:0,count:n)
+            try p.rgba.withUnsafeBytes { raw in
+                let b = raw.bindMemory(to:UInt8.self)
+                for i in 0..<n {
+                    if i%65536 == 0 { try check() }
+                    let q = i*4
+                    let yv = Float(luma709(Double(b[q]),Double(b[q+1]),Double(b[q+2])))
+                    yIn[i] = yv; yOut[i] = yv
+                }
+            }
+            let doLuma = mode == "luma" || mode == "balanced"
+            let doChroma = mode == "chroma" || mode == "balanced"
+            let expN = 4096
+            let expScale: Float = Float(expN - 1) / 12.0
+            let expLut = (0..<expN).map { Float(exp(-Double($0) / Double(expScale))) }
+            @inline(__always) func baseLuma(_ bb:UnsafeBufferPointer<UInt8>,_ i:Int)->Float {
+                let q = i*4
+                return 0.2126*Float(bb[q]) + 0.7152*Float(bb[q+1]) + 0.0722*Float(bb[q+2])
+            }
+            try f.base.pixels.rgba.withUnsafeBytes { baseRaw in
+                let bb = baseRaw.bindMemory(to:UInt8.self)
+                try legal.withUnsafeBytes { lRaw in
+                    let leg = lRaw.bindMemory(to:UInt8.self)
+                    if doLuma {
+                        // O(n) legal-only Immerkaer 3x3 Laplacian histograms for dark/bright noise floors (checkerboard-safe)
+                        var histDark = [Int](repeating:0,count:256)
+                        var histBright = [Int](repeating:0,count:256)
+                        var cntDark = 0, cntBright = 0
+                        if w >= 3 && h >= 3 {
+                            for y in 1..<h-1 {
+                                if y%32 == 0 { try check() }
+                                let r0 = (y - 1)*w, r1 = y*w, r2 = (y + 1)*w
+                                for x in 1..<w-1 {
+                                    let i = r1 + x
+                                    if leg[r0+x-1] == 0 || leg[r0+x] == 0 || leg[r0+x+1] == 0 ||
+                                       leg[r1+x-1] == 0 || leg[i] == 0    || leg[r1+x+1] == 0 ||
+                                       leg[r2+x-1] == 0 || leg[r2+x] == 0 || leg[r2+x+1] == 0 { continue }
+                                    let lap = abs(yIn[r0+x-1] - 2.0*yIn[r0+x] + yIn[r0+x+1]
+                                                - 2.0*yIn[r1+x-1] + 4.0*yIn[i] - 2.0*yIn[r1+x+1]
+                                                + yIn[r2+x-1] - 2.0*yIn[r2+x] + yIn[r2+x+1]) * (1.0 / 6.0)
+                                    let bin = min(255, Int(lap * 4.0))
+                                    if baseLuma(bb, i) < 100.0 { histDark[bin] += 1; cntDark += 1 }
+                                    else { histBright[bin] += 1; cntBright += 1 }
+                                }
+                            }
+                        }
+                        func histMedianSigma(_ hist: [Int], _ total: Int) -> Float {
+                            guard total > 0 else { return -1.0 }
+                            let half = total / 2
+                            var acc = 0
+                            for b in 0..<256 {
+                                acc += hist[b]
+                                if acc >= half { return (Float(b) + 0.5) * 0.25 / 0.6745 }
+                            }
+                            return 64.0 / 0.6745
+                        }
+                        var sigDark = histMedianSigma(histDark, cntDark)
+                        var sigBright = histMedianSigma(histBright, cntBright)
+                        if sigDark < 0 { sigDark = sigBright >= 0 ? sigBright : 3.5 }
+                        if sigBright < 0 { sigBright = sigDark }
+                        let sCurve = Float(0.68 + 0.44 * level)
+                        let hBright: Float = edges
+                            ? min(Float(6.0 + 7.0*level), max(Float(3.0 + 1.4*level), 2.45 * max(sigBright, 1.0) * sCurve))
+                            : Float(12.0 + 12.0*level)
+                        let hDark: Float = edges
+                            ? min(Float(10.0 + 8.0*level), max(Float(4.0 + 2.0*level), 2.42 * max(sigDark, 1.2) * sCurve))
+                            : Float(15.0 + 14.0*level)
+                        let sigC = Float(edges ? (15.0 + 13.5*level) : 44.0)
+                        let rad = level > 0.75 ? 3 : 2
+                        let spDen: Float = rad == 3 ? 8.0 : 4.5
+                        let baseKy = Float(0.20*level + 0.80*(1.0 - (1.0 - level)*(1.0 - level)))
+                        let stripH = 128
+                        let maxSH = stripH + 2
+                        var num = [Float](repeating:0,count:stripH*w)
+                        var den = [Float](repeating:0,count:stripH*w)
+                        var inv2hv2Strip = [Float](repeating:0,count:stripH*w)
+                        var inv2sc2Strip = [Float](repeating:0,count:stripH*w)
+                        var d2H = [Float](repeating:0,count:maxSH*w)
+                        var cntH = [UInt8](repeating:0,count:maxSH*w)
+                        for s0 in stride(from:0,to:h,by:stripH) {
+                            try check()
+                            let s1 = min(h, s0 + stripH)
+                            let rows = s1 - s0
+                            for r in 0..<rows {
+                                let y = s0 + r
+                                let ym = max(0, y - 1), yp = min(h - 1, y + 1)
+                                let r0 = ym * w, rowOff = y * w, r2 = yp * w, dstOff = r * w
+                                for x in 0..<w {
+                                    let i = rowOff + x
+                                    num[dstOff+x] = yIn[i]
+                                    den[dstOff+x] = 1.0
+                                    guard leg[i] > 0 else { continue }
+                                    var ew: Float = 0.0
+                                    if edges {
+                                        let yc = yIn[i]
+                                        let xm = max(0, x - 1), xp = min(w - 1, x + 1)
+                                        @inline(__always) func ly(_ idx: Int) -> Float { leg[idx] > 0 ? yIn[idx] : yc }
+                                        let tl = ly(r0 + xm), tc = ly(r0 + x), tr = ly(r0 + xp)
+                                        let ml = ly(rowOff + xm),              mr = ly(rowOff + xp)
+                                        let bl = ly(r2 + xm), bc = ly(r2 + x), br = ly(r2 + xp)
+                                        let gx = (tr + 2.0*mr + br - tl - 2.0*ml - bl) * 0.125
+                                        let gy = (bl + 2.0*bc + br - tl - 2.0*tc - tr) * 0.125
+                                        let g = sqrt(gx*gx + gy*gy)
+                                        ew = min(Float(1.0), max(Float(0.0), (g - 8.2) / 13.8))
+                                    }
+                                    let shadow = min(Float(1), max(Float(0), (160.0 - baseLuma(bb, i)) / 120.0))
+                                    let hv = max(Float(1.4), (hBright + (hDark - hBright) * shadow) * (1.0 - 0.72 * ew))
+                                    let sc = max(Float(2.8), sigC * (1.0 - 0.72 * ew))
+                                    inv2hv2Strip[dstOff+x] = 1.0 / (2.0 * hv * hv)
+                                    inv2sc2Strip[dstOff+x] = 1.0 / (2.0 * sc * sc)
+                                }
+                            }
+                            let p0 = max(0, s0 - 1), p1 = min(h, s1 + 1)
+                            let pRows = p1 - p0
+                            for dy in -rad...rad {
+                                for dx in -rad...rad where !(dx == 0 && dy == 0) {
+                                    let xStart = max(0, -dx), xEnd = min(w, w - dx)
+                                    guard xStart < xEnd else { continue }
+                                    let sp = Float(exp(-Double(dx*dx + dy*dy) / Double(spDen)))
+                                    for pr in 0..<pRows {
+                                        let y = p0 + pr
+                                        let ny = y + dy
+                                        let dstRow = pr * w
+                                        if ny < 0 || ny >= h {
+                                            for x in 0..<w { d2H[dstRow+x] = 0; cntH[dstRow+x] = 0 }
+                                            continue
+                                        }
+                                        let rowA = y * w, rowB = ny * w
+                                        var prevD: Float = 0, prevC: UInt8 = 0
+                                        var curD: Float = 0, curC: UInt8 = 0
+                                        @inline(__always) func pairVal(_ xx:Int)->(Float,UInt8) {
+                                            let nx = xx + dx
+                                            if nx < 0 || nx >= w { return (0,0) }
+                                            if leg[rowA+xx] == 0 || leg[rowB+nx] == 0 { return (0,0) }
+                                            let diff = yIn[rowA+xx] - yIn[rowB+nx]
+                                            return (diff*diff, 1)
+                                        }
+                                        (curD, curC) = pairVal(0)
+                                        for x in 0..<w {
+                                            let (nextD, nextC): (Float, UInt8) = (x + 1 < w) ? pairVal(x + 1) : (0, 0)
+                                            d2H[dstRow+x] = prevD + curD + nextD
+                                            cntH[dstRow+x] = prevC &+ curC &+ nextC
+                                            prevD = curD; prevC = curC
+                                            curD = nextD; curC = nextC
+                                        }
+                                    }
+                                    for r in 0..<rows {
+                                        let y = s0 + r
+                                        let ny = y + dy
+                                        if ny < 0 || ny >= h { continue }
+                                        let pr = y - p0
+                                        let r0 = max(0, pr - 1) * w, r1 = pr * w, r2 = min(pRows - 1, pr + 1) * w
+                                        let rowA = y * w, rowB = ny * w, outOff = r * w
+                                        for x in xStart..<xEnd {
+                                            let i = rowA + x, j = rowB + x + dx
+                                            if leg[i] == 0 || leg[j] == 0 { continue }
+                                            let c = Int(cntH[r0+x]) + Int(cntH[r1+x]) + Int(cntH[r2+x])
+                                            if c == 0 { continue }
+                                            let d2p = (d2H[r0+x] + d2H[r1+x] + d2H[r2+x]) / Float(c)
+                                            let dc = yIn[i] - yIn[j]
+                                            let arg = d2p * inv2hv2Strip[outOff+x] + dc * dc * inv2sc2Strip[outOff+x]
+                                            let wgt: Float = arg >= 12.0 ? 0 : (arg <= 0 ? sp : sp * expLut[Int(arg * expScale)])
+                                            num[outOff+x] += yIn[j] * wgt
+                                            den[outOff+x] += wgt
+                                        }
+                                    }
+                                }
+                            }
+                            for r in 0..<rows {
+                                let y = s0 + r, rowOff = y * w, srcOff = r * w
+                                for x in 0..<w {
+                                    let i = rowOff + x
+                                    guard edit[i] > 0, leg[i] > 0 else { continue }
+                                    let shadow = min(Float(1), max(Float(0), (160.0 - baseLuma(bb, i)) / 120.0))
+                                    let gainY = (prefer ? 0.35 + 0.65 * shadow : 1.0) * baseKy * (texture ? (0.84 + 0.16 * shadow) : 1.0)
+                                    let yFilt = num[srcOff+x] / den[srcOff+x]
+                                    yOut[i] = yIn[i] + (yFilt - yIn[i]) * gainY * Float(blend.inside(i))
+                                }
                             }
                         }
                     }
-                }
-                for y in 1..<h-1 {
-                    if y%16 == 0 { try check() }
-                    for x in 1..<w-1 {
-                        let i = y*w+x
-                        guard candidates[i] != 0 else { continue }
-                        let a = rgb(i), l = light(a)
-                        for (dx,dy,flag) in [(0,1,UInt8(1)),(1,0,UInt8(2))] where candidates[i]&flag != 0 {
-                            var length = 1
-                            for sign in [-1,1] {
-                                var drift = 0
-                                for step in 1...15 {
-                                    var hit = false
-                                    for change in [0,-1,1] {
-                                        let xx = x+dx*sign*step+dy*(drift+change)
-                                        let yy = y+dy*sign*step+dx*(drift+change)
-                                        guard xx>=0, yy>=0, xx<w, yy<h else { continue }
-                                        let j = yy*w+xx
-                                        if candidates[j]&flag != 0 && abs(light(rgb(j))-l)<32 {
-                                            drift += change; hit = true; break
+                    try p.rgba.withUnsafeBytes { raw in
+                        let b = raw.bindMemory(to:UInt8.self)
+                        try edit.withUnsafeBytes { eRaw in
+                            let ed = eRaw.bindMemory(to:UInt8.self)
+                            try output.withUnsafeMutableBytes { dst in
+                                let dest = dst.bindMemory(to:UInt8.self)
+                                let radC = level > 0.70 ? 4 : 3
+                                let sigYC = Float(10.0 + 6.0 * level)
+                                let sigCC = Float(32.0 + 30.0 * level)
+                                let inv2yc2: Float = 1.0 / (2.0 * sigYC * sigYC)
+                                let inv2cc2: Float = 1.0 / (2.0 * sigCC * sigCC)
+                                let spCDen = Float(2.0 * pow(Double(radC) * 0.65, 2))
+                                let baseKc = Float(0.55*level + 0.45*(1.0 - (1.0 - level)*(1.0 - level)))
+                                let stripH = 128
+                                let bPtr = b.baseAddress!
+                                let bbPtr = bb.baseAddress!
+                                let legPtr = leg.baseAddress!
+                                let edPtr = ed.baseAddress!
+                                let destPtr = dest.baseAddress!
+                                for s0 in stride(from:0,to:h,by:stripH) {
+                                    try check()
+                                    let s1 = min(h, s0 + stripH)
+                                    let rows = s1 - s0
+                                    let chunks = min(rows, 8)
+                                    yIn.withUnsafeBufferPointer { yInBuf in
+                                        yOut.withUnsafeBufferPointer { yOutBuf in
+                                            expLut.withUnsafeBufferPointer { lutBuf in
+                                                let yInP = yInBuf.baseAddress!
+                                                let yOutP = yOutBuf.baseAddress!
+                                                let lutP = lutBuf.baseAddress!
+                                                DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
+                                                    let r0 = s0 + rows * chunk / chunks
+                                                    let r1 = s0 + rows * (chunk + 1) / chunks
+                                                    for y in r0..<r1 {
+                                                        let rowOff = y * w
+                                                        for x in 0..<w {
+                                                            let i = rowOff + x
+                                                            guard edPtr[i] > 0 else { continue }
+                                                            let q = i * 4
+                                                            let r0v = Float(bPtr[q]), g0v = Float(bPtr[q+1]), b0v = Float(bPtr[q+2])
+                                                            let yi = yInP[i]
+                                                            var cr = r0v - yi, cg = g0v - yi, cb = b0v - yi
+                                                            if doChroma && legPtr[i] > 0 {
+                                                                let yg = yOutP[i]
+                                                                var sr = cr, sg = cg, sb = cb, mass: Float = 1.0
+                                                                let yLo = max(0, y - radC), yHi = min(h - 1, y + radC)
+                                                                let xLo = max(0, x - radC), xHi = min(w - 1, x + radC)
+                                                                for row in yLo...yHi {
+                                                                    let dy = row - y, dy2sp = Float(dy*dy)
+                                                                    let rOff = row * w
+                                                                    for col in xLo...xHi {
+                                                                        let j = rOff + col
+                                                                        if j == i || legPtr[j] == 0 { continue }
+                                                                        let dx = col - x
+                                                                        let dyg = yOutP[j] - yg
+                                                                        let jq = j * 4, yj = yInP[j]
+                                                                        let nr = Float(bPtr[jq]) - yj, ng = Float(bPtr[jq+1]) - yj, nb = Float(bPtr[jq+2]) - yj
+                                                                        let dr = nr - cr, dg = ng - cg, db = nb - cb
+                                                                        let dc2 = (dr*dr + dg*dg + db*db) * (1.0 / 3.0)
+                                                                        let arg = (dy2sp + Float(dx*dx)) / spCDen + dyg*dyg*inv2yc2 + dc2*inv2cc2
+                                                                        let wgt: Float = arg >= 12.0 ? 0 : (arg <= 0 ? 1 : lutP[Int(arg * expScale)])
+                                                                        sr += nr*wgt; sg += ng*wgt; sb += nb*wgt; mass += wgt
+                                                                    }
+                                                                }
+                                                                let yb = 0.2126*Float(bbPtr[q]) + 0.7152*Float(bbPtr[q+1]) + 0.0722*Float(bbPtr[q+2])
+                                                                let shadow = min(Float(1), max(Float(0), (160.0 - yb) / 120.0))
+                                                                let gainC = (prefer ? 0.35 + 0.65 * shadow : 1.0)
+                                                                let kc = min(Float(1.0), baseKc * (0.78 + 0.25 * shadow)) * gainC * Float(blend.inside(i))
+                                                                cr += (sr / mass - cr) * kc
+                                                                cg += (sg / mass - cg) * kc
+                                                                cb += (sb / mass - cb) * kc
+                                                            }
+                                                            let yo = yOutP[i]
+                                                            destPtr[q] = byte(Double(yo + cr))
+                                                            destPtr[q+1] = byte(Double(yo + cg))
+                                                            destPtr[q+2] = byte(Double(yo + cb))
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    if !hit { break }
-                                    length += 1
                                 }
-                            }
-                            if length>=15 { candidates[i] |= 4; break }
-                        }
-                        guard candidates[i]&17 != 0 && candidates[i]&34 != 0 else { continue }
-                        // A compact spot must close in every direction, with a
-                        // similar exterior and roughly equal opposing radii.
-                        var radii = [Int](), low = 255.0, high = 0.0
-                        for (dx,dy) in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)] {
-                            for r in 1...7 {
-                                let xx = x+r*dx, yy = y+r*dy
-                                guard xx>=0,yy>=0,xx<w,yy<h,legal[yy*w+xx]>0 else { break }
-                                let z = light(rgb(yy*w+xx))
-                                if abs(l-z)<15 { continue }
-                                if abs(l-z)>=24 { radii.append(r);low=min(low,z);high=max(high,z) }
-                                break
-                            }
-                        }
-                        guard radii.count==8, high-low<26 else { continue }
-                        let r = radii[0]
-                        guard radii.prefix(4).allSatisfy({$0==r}),
-                              radii.suffix(4).allSatisfy({$0==Int(ceil(Double(r)/sqrt(2.0)))}),
-                              r>1 || (abs(l-low)>95 && (l<=12 || l>=243)) else { continue }
-                        for v in (1-r)..<r {
-                            for u in (1-r)..<r where u*u+v*v<r*r {
-                                let j = i+v*w+u
-                                if candidates[j] != 0 && abs(light(rgb(j))-l)<15 { candidates[j] |= 8 }
                             }
                         }
                     }
                 }
             }
+            return output
+        }
+
+        // Classic deblur-v1: strip-based multi-scale 3x3+5x5 gradient-coherence-gated Rec.709 sharpening.
+        if mode == "deblur" {
+            let range3 = (0...1020).map { exp(-Double($0*$0)/(32.0*45.0*45.0)) }
+            let range5 = (0...1020).map { exp(-Double($0*$0)/(32.0*50.0*50.0)) }
+            let sp3 = (0...2).map { exp(-Double($0)/2.0) }
+            let sp5 = (0...8).map { exp(-Double($0)/4.5) }
+            let gain = 3.40 * (0.48 * level + 0.52 * pow(level, 0.84))
+            let stripH = 128
+            var yStrip = [Double](repeating:0,count:(stripH + 4) * w)
+            try p.rgba.withUnsafeBytes { raw in
+                let b = raw.bindMemory(to:UInt8.self)
+                try legal.withUnsafeBytes { lRaw in
+                    let leg = lRaw.bindMemory(to:UInt8.self)
+                    try output.withUnsafeMutableBytes { dst in
+                        let dest = dst.bindMemory(to:UInt8.self)
+                        for s0 in stride(from:0,to:h,by:stripH) {
+                            try check()
+                            let s1 = min(h, s0 + stripH)
+                            let p0 = max(0, s0 - 2), p1 = min(h, s1 + 2)
+                            for py in p0..<p1 {
+                                let dstRow = (py - p0) * w, srcRow = py * w
+                                for x in 0..<w {
+                                    let q = (srcRow + x) * 4
+                                    yStrip[dstRow + x] = luma709(Double(b[q]), Double(b[q+1]), Double(b[q+2]))
+                                }
+                            }
+                            for y in s0..<s1 {
+                                if y%8 == 0 { try check() }
+                                let ym = max(0, y - 1), yp = min(h - 1, y + 1)
+                                let yLo5 = max(0, y - 2), yHi5 = min(h - 1, y + 2)
+                                let r0 = ym * w, r1 = y * w, r2 = yp * w
+                                let sr0 = (ym - p0) * w, sr1 = (y - p0) * w, sr2 = (yp - p0) * w
+                                for x in 0..<w {
+                                    let i = r1 + x
+                                    guard edit[i] > 0 else { continue }
+                                    let l = yStrip[sr1 + x]
+                                    var sum3 = 0.0, mass3 = 0.0, lo = l, hi = l
+                                    let xm = max(0, x - 1), xp = min(w - 1, x + 1)
+                                    for row in ym...yp {
+                                        let dy = row - y, dy2 = dy * dy, rOff = row * w, sOff = (row - p0) * w
+                                        for col in xm...xp {
+                                            guard leg[rOff + col] > 0 else { continue }
+                                            let z = yStrip[sOff + col]
+                                            let dx = col - x
+                                            let idx = min(1020, Int((abs(z - l) * 4.0).rounded()))
+                                            let wgt = range3[idx] * sp3[dx*dx + dy2]
+                                            sum3 += z * wgt; mass3 += wgt
+                                            if z < lo { lo = z }
+                                            if z > hi { hi = z }
+                                        }
+                                    }
+                                    guard mass3 > 0.001 else { continue }
+                                    var sum5 = 0.0, mass5 = 0.0
+                                    let xLo5 = max(0, x - 2), xHi5 = min(w - 1, x + 2)
+                                    for row in yLo5...yHi5 {
+                                        let dy = row - y, dy2 = dy * dy, rOff = row * w, sOff = (row - p0) * w
+                                        for col in xLo5...xHi5 {
+                                            guard leg[rOff + col] > 0 else { continue }
+                                            let z = yStrip[sOff + col]
+                                            let dx = col - x
+                                            let idx = min(1020, Int((abs(z - l) * 4.0).rounded()))
+                                            let wgt = range5[idx] * sp5[dx*dx + dy2]
+                                            sum5 += z * wgt; mass5 += wgt
+                                        }
+                                    }
+                                    @inline(__always) func ly(_ fIdx: Int, _ sIdx: Int) -> Double { leg[fIdx] > 0 ? yStrip[sIdx] : l }
+                                    let tl = ly(r0 + xm, sr0 + xm), tc = ly(r0 + x, sr0 + x), tr = ly(r0 + xp, sr0 + xp)
+                                    let ml = ly(r1 + xm, sr1 + xm),                           mr = ly(r1 + xp, sr1 + xp)
+                                    let bl = ly(r2 + xm, sr2 + xm), bc = ly(r2 + x, sr2 + x), br = ly(r2 + xp, sr2 + xp)
+                                    let gx = (tr + 2.0*mr + br - tl - 2.0*ml - bl) * 0.125
+                                    let gy = (bl + 2.0*bc + br - tl - 2.0*tc - tr) * 0.125
+                                    let grad = hypot(gx, gy)
+                                    let rng = hi - lo
+                                    let mono = min(1.0, max(0.0, grad / (rng * 0.45 + 1e-6)))
+                                    let tEdge = min(1.0, max(0.0, (rng - 5.0) / 12.0))
+                                    let coh = min(1.0, max(0.0, (mono - 0.45) / 0.35))
+                                    let gate = (0.10 + 0.90 * tEdge) * (0.05 + 0.95 * coh)
+                                    let coreThr = 0.35 * (1.0 - 0.85 * tEdge * coh)
+                                    let hp3 = l - sum3 / mass3
+                                    let hp5 = mass5 > 0.001 ? (l - sum5 / mass5) : hp3
+                                    let hp = 0.58 * hp3 + 0.42 * hp5
+                                    let mag = abs(hp)
+                                    let cored = mag > coreThr ? (hp > 0 ? mag - coreThr : -(mag - coreThr)) : 0.0
+                                    let rawDelta = gain * gate * cored
+                                    let hf = 0.22 + 0.72 * (tEdge * coh)
+                                    let up = max(0.0, hi - l) * hf
+                                    let dn = max(0.0, l - lo) * hf
+                                    let d = min(up, max(-dn, rawDelta)) * blend.inside(i)
+                                    let q = i*4
+                                    dest[q] = byte(Double(b[q]) + d)
+                                    dest[q+1] = byte(Double(b[q+1]) + d)
+                                    dest[q+2] = byte(Double(b[q+2]) + d)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return output
+        }
+
+        // Classic scratch-v1: exact discrete-circle spot geometry, dark-adaptive & desaturated-chroma contrast,
+        // straight-ridge backbone bridging, endpoint discontinuity separation, and 0-px adjacentContact advisory.
+        guard w>=5, h>=5 else { throw noContext }
+        try p.rgba.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to:UInt8.self)
+            @inline(__always) func rgb(_ i:Int)->C { C(Double(b[i*4]),Double(b[i*4+1]),Double(b[i*4+2])) }
+            @inline(__always) func light(_ c:C)->Double { luma709(c.x,c.y,c.z) }
+            @inline(__always) func sat(_ c:C)->Double { c.max() - c.min() }
+            @inline(__always) func spotThr(_ bgL:Double)->Double {
+                max(6.5, min(22.0, 0.19 * bgL + 0.4))
+            }
+            @inline(__always) func desatDarkDist(_ a:C,_ bg:C)->Double {
+                let sa = sat(a), sb = sat(bg)
+                guard sa <= 24.0, sb >= 45.0, sa < sb * 0.45, light(a) < light(bg) - 2.0 else { return 0.0 }
+                let dx = a.x - bg.x, dy = a.y - bg.y, dz = a.z - bg.z
+                return sqrt(dx*dx + dy*dy + dz*dz) * 0.42
+            }
+            var candidates = [UInt8](repeating:0,count:n)
+            var spanH = [UInt8](repeating:0,count:n)
+            var spanV = [UInt8](repeating:0,count:n)
+            for (stride,along,size,rows,flag) in [(1,w,w,h,UInt8(1)),(w,1,h,w,UInt8(2))] {
+                for row in 0..<rows {
+                    if row%16 == 0 { try check() }
+                    for x in 1..<size-1 {
+                        let i = row*along+x*stride
+                        guard legal[i]>0, legal[i-stride]>0 else { continue }
+                        let a = rgb(i), u = rgb(i-stride), l = light(a), lu = light(u)
+                        let aSat = sat(a)
+                        guard aSat <= 60 else { continue }
+                        let d0 = l - lu
+                        let eff0 = max(abs(d0), desatDarkDist(a, u))
+                        guard eff0 >= spotThr(lu) else { continue }
+                        let innerTol = min(14.0, max(3.5, eff0 * 0.45))
+                        for width in 1...min(13, size-x-1) {
+                            let j = i + width*stride
+                            guard legal[j]>0 else { break }
+                            let v = rgb(j), lv = light(v)
+                            let desatV = desatDarkDist(a, v)
+                            if desatV < spotThr(lv) && abs(l - lv) <= innerTol && abs(v.x-a.x)+abs(v.y-a.y)+abs(v.z-a.z) < 55 { continue }
+                            let bgL = (lu + lv) * 0.5
+                            let thr = spotThr(bgL)
+                            let dU = l - lu, dV = l - lv
+                            let effU = max(abs(dU), desatDarkDist(a, u))
+                            let effV = max(abs(dV), desatV)
+                            guard dU * dV > 0, effU >= thr, effV >= thr else { break }
+                            let bgDiff = abs(lu - lv)
+                            guard bgDiff <= 36.0 else { break }
+                            let bg = (u + v) * 0.5
+                            let avgBgSat = (sat(u) + sat(v)) * 0.5
+                            let meanBgSat = sat(bg)
+                            let okSpotSat = aSat < avgBgSat * 0.85 + 4.0 || (aSat < 8.0 && abs(l - bgL) > 95.0)
+                            guard okSpotSat else { break }
+                            let okRidge = width <= 4 && abs(dU) >= 23.0 && abs(dV) >= 23.0 && bgDiff <= 26.0 &&
+                                aSat <= 42.0 && (aSat < meanBgSat * 0.85 + 4.0 || (aSat < 8.0 && abs(l - bgL) > 95.0))
+                            let bit: UInt8 = okRidge ? flag : (flag << 4)
+                            for k in 0..<width {
+                                let idx = i + k*stride
+                                candidates[idx] |= bit
+                                if flag == 1 {
+                                    if spanH[idx] == 0 || UInt8(width) < spanH[idx] { spanH[idx] = UInt8(width) }
+                                } else {
+                                    if spanV[idx] == 0 || UInt8(width) < spanV[idx] { spanV[idx] = UInt8(width) }
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Pass 2A: Verify elongated scratches (bit 4) and straight ridge backbones.
+            var backbone = [UInt8](repeating:0,count:n)
+            for y in 1..<h-1 {
+                if y%16 == 0 { try check() }
+                for x in 1..<w-1 {
+                    let i = y*w+x
+                    guard candidates[i] != 0 else { continue }
+                    let l = light(rgb(i))
+                    for (dx,dy,flag) in [(0,1,UInt8(1)),(1,0,UInt8(2))] where candidates[i]&(flag | (flag<<4)) != 0 {
+                        var straight = 1, thinNeg = 0, thinPos = 0
+                        let selfThin = (candidates[i] & flag) != 0
+                        for sign in [-1,1] {
+                            for step in 1...18 {
+                                let xx = x + dx*sign*step, yy = y + dy*sign*step
+                                guard xx>=0, yy>=0, xx<w, yy<h else { break }
+                                let j = yy*w+xx
+                                let cj = candidates[j]
+                                if cj & (flag | (flag<<4)) != 0 && abs(light(rgb(j))-l) < 24 {
+                                    straight += 1
+                                    if cj & flag != 0 {
+                                        if sign < 0 { thinNeg += 1 } else { thinPos += 1 }
+                                    }
+                                } else { break }
+                            }
+                        }
+                        let bridged = selfThin ? (thinNeg + thinPos + 1 >= 15) : (thinNeg >= 3 && thinPos >= 3 && thinNeg + thinPos >= 12)
+                        if straight >= 15 && bridged {
+                            backbone[i] |= flag
+                            candidates[i] |= 4
+                            break
+                        }
+                        guard candidates[i] & flag != 0 else { continue }
+                        let curSpan = flag == 1 ? Int(spanH[i]) : Int(spanV[i])
+                        var length = 1, spanSum = curSpan, matched = 1
+                        for sign in [-1,1] {
+                            var drift = 0
+                            for step in 1...18 {
+                                var hit = false
+                                for change in [0,-1,1] {
+                                    let xx = x+dx*sign*step+dy*(drift+change)
+                                    let yy = y+dy*sign*step+dx*(drift+change)
+                                    guard xx>=0, yy>=0, xx<w, yy<h else { continue }
+                                    let j = yy*w+xx
+                                    if candidates[j]&flag != 0 && abs(light(rgb(j))-l)<32 {
+                                        drift += change; hit = true
+                                        let sp = flag == 1 ? Int(spanH[j]) : Int(spanV[j])
+                                        spanSum += sp; matched += 1
+                                        break
+                                    }
+                                }
+                                if !hit { break }
+                                length += 1
+                            }
+                        }
+                        if length >= 15 {
+                            let avgSpan = Double(spanSum) / Double(matched)
+                            if Double(curSpan) <= avgSpan + 1.2 {
+                                candidates[i] |= 4
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            var hadContactAmbiguity = false
+            // Pass 2A-End: Detect cross-section widening, lateral shifts, or abrupt narrow nubs
+            // at straight-backbone endpoints; detach compact endpoint lobes before circular spot recovery.
+            for (vertical, flag) in [(true, UInt8(1)), (false, UInt8(2))] {
+                let alongSize = vertical ? h : w
+                let perpSize = vertical ? w : h
+                @inline(__always) func idxAt(_ a: Int, _ c: Int) -> Int {
+                    vertical ? (a * w + c) : (c * w + a)
+                }
+                func crossBounds(_ a: Int, _ seed: Int, _ refL: Double) -> (Int, Int)? {
+                    guard a >= 0, a < alongSize, seed >= 0, seed < perpSize else { return nil }
+                    let sIdx = idxAt(a, seed)
+                    guard legal[sIdx] > 0, candidates[sIdx] != 0, abs(light(rgb(sIdx)) - refL) < 20 else { return nil }
+                    var lo = seed, hi = seed
+                    while lo > 0 && seed - lo < 14 {
+                        let k = idxAt(a, lo - 1)
+                        if legal[k] > 0 && candidates[k] != 0 && abs(light(rgb(k)) - refL) < 20 { lo -= 1 } else { break }
+                    }
+                    while hi + 1 < perpSize && hi - seed < 14 {
+                        let k = idxAt(a, hi + 1)
+                        if legal[k] > 0 && candidates[k] != 0 && abs(light(rgb(k)) - refL) < 20 { hi += 1 } else { break }
+                    }
+                    return (lo, hi)
+                }
+                for a0 in 1..<alongSize-1 {
+                    if a0 % 16 == 0 { try check() }
+                    var c = 1
+                    while c < perpSize - 1 {
+                        let p0 = idxAt(a0, c)
+                        guard backbone[p0] & flag != 0, legal[p0] > 0 else { c += 1; continue }
+                        let refL = light(rgb(p0))
+                        guard let (bLo, bHi) = crossBounds(a0, c, refL) else { c += 1; continue }
+                        let bW = bHi - bLo + 1
+                        c = bHi + 1
+                        guard bW >= 1 && bW <= 4 else { continue }
+                        var allBackbone = true
+                        for cc in bLo...bHi {
+                            if backbone[idxAt(a0, cc)] & flag == 0 { allBackbone = false; break }
+                        }
+                        guard allBackbone else { continue }
+                        for endSign in [-1, 1] {
+                            let aNext = a0 + endSign
+                            guard aNext >= 0, aNext < alongSize else { continue }
+                            var seeds = [(Int, Int)]()
+                            var nextSameExact = true
+                            for cc in bLo...bHi {
+                                let k = idxAt(aNext, cc)
+                                if legal[k] > 0 && candidates[k] != 0 && abs(light(rgb(k)) - refL) < 20 {
+                                    seeds.append((aNext, cc))
+                                } else {
+                                    nextSameExact = false
+                                }
+                            }
+                            guard !seeds.isEmpty else { continue }
+                            if nextSameExact {
+                                var widened = false
+                                if bLo > 0 {
+                                    let kl = idxAt(aNext, bLo - 1)
+                                    if legal[kl] > 0 && candidates[kl] != 0 && abs(light(rgb(kl)) - refL) < 20 { widened = true }
+                                }
+                                if !widened && bHi + 1 < perpSize {
+                                    let kr = idxAt(aNext, bHi + 1)
+                                    if legal[kr] > 0 && candidates[kr] != 0 && abs(light(rgb(kr)) - refL) < 20 { widened = true }
+                                }
+                                guard widened else { continue }
+                            }
+                            var uniformOk = true
+                            for step in 1...10 {
+                                let aa = a0 - endSign * step
+                                guard aa >= 0, aa < alongSize else { uniformOk = false; break }
+                                guard let (sLo, sHi) = crossBounds(aa, bLo, refL), sLo == bLo, sHi == bHi else {
+                                    uniformOk = false; break
+                                }
+                                for cc in bLo...bHi {
+                                    if backbone[idxAt(aa, cc)] & flag == 0 { uniformOk = false; break }
+                                }
+                                if !uniformOk { break }
+                            }
+                            guard uniformOk else { continue }
+                            var queue = seeds
+                            var visited = Set<Int>(seeds.map { idxAt($0.0, $0.1) })
+                            var tipPixels = [Int]()
+                            var head = 0
+                            var maxStep = 1, minPerp = bHi, maxPerp = bLo, aNextCount = 0
+                            var overflow = false
+                            while head < queue.count {
+                                let (aa, cc) = queue[head]; head += 1
+                                let step = (aa - a0) * endSign
+                                if step > 11 || cc < bLo - 12 || cc > bHi + 12 || visited.count > 196 {
+                                    overflow = true; break
+                                }
+                                let idx = idxAt(aa, cc)
+                                tipPixels.append(idx)
+                                if step > maxStep { maxStep = step }
+                                if step == 1 { aNextCount += 1 }
+                                if cc < minPerp { minPerp = cc }
+                                if cc > maxPerp { maxPerp = cc }
+                                for (da, dc) in [(endSign, 0), (-endSign, 0), (0, -1), (0, 1)] {
+                                    let na = aa + da, nc = cc + dc
+                                    guard na >= 0, na < alongSize, nc >= 0, nc < perpSize else { continue }
+                                    let nStep = (na - a0) * endSign
+                                    guard nStep >= 1 else { continue }
+                                    let nIdx = idxAt(na, nc)
+                                    guard !visited.contains(nIdx), legal[nIdx] > 0, candidates[nIdx] != 0,
+                                          abs(light(rgb(nIdx)) - refL) < 20 else { continue }
+                                    visited.insert(nIdx)
+                                    queue.append((na, nc))
+                                }
+                            }
+                            guard !overflow, !tipPixels.isEmpty else { continue }
+                            let tipSpan = maxPerp - minPerp + 1
+                            let widenedLobe = tipSpan > bW && maxStep <= tipSpan + 2 && maxStep <= 11
+                            var shiftedLobe = false
+                            if !widenedLobe && tipSpan == bW && bW >= 3 && (minPerp < bLo || maxPerp > bHi) && maxStep >= 2 && maxStep <= bW {
+                                let shiftDir = minPerp < bLo ? -1 : 1
+                                var slantedLine = false
+                                for step in 11...40 {
+                                    let aa = a0 - endSign * step
+                                    guard aa >= 0, aa < alongSize else { break }
+                                    guard let (sLo, sHi) = crossBounds(aa, bLo, refL) else { break }
+                                    if sLo == bLo && sHi == bHi { continue }
+                                    if sLo == bLo - shiftDir && sHi == bHi - shiftDir { slantedLine = true }
+                                    break
+                                }
+                                if !slantedLine { shiftedLobe = true }
+                            }
+                            let narrowNub = bW >= 2 && maxStep <= 2 && minPerp >= bLo && maxPerp <= bHi && aNextCount < bW && tipPixels.count <= bW
+                            guard widenedLobe || shiftedLobe || narrowNub else { continue }
+                            var tipEdited = false
+                            for idx in tipPixels {
+                                backbone[idx] &= ~flag
+                                candidates[idx] &= ~UInt8(4)
+                                if edit[idx] > 0 { tipEdited = true }
+                            }
+                            if tipEdited { hadContactAmbiguity = true }
+                        }
+                    }
+                }
+            }
+
+            // Pass 2B: Trim short non-backbone side protrusions attached to a straight ridge.
+            var trimMark = [UInt8](repeating:0,count:n)
+            for y in 1..<h-1 {
+                for x in 1..<w-1 {
+                    let i = y*w+x
+                    guard candidates[i] & 4 != 0, backbone[i] == 0 else { continue }
+                    let l = light(rgb(i))
+                    if candidates[i] & 1 != 0 {
+                        var adjBackbone = false
+                        for sx in [-1, 1] {
+                            if x+sx >= 0 && x+sx < w && backbone[y*w+x+sx] & 1 != 0 { adjBackbone = true; break }
+                        }
+                        if adjBackbone {
+                            var vRun = 1
+                            for sgn in [-1, 1] {
+                                for k in 1...6 {
+                                    let ny = y + sgn*k
+                                    if ny >= 0 && ny < h && candidates[ny*w+x] != 0 && abs(light(rgb(ny*w+x))-l)<20 { vRun += 1 }
+                                    else { break }
+                                }
+                            }
+                            if vRun <= 3 { trimMark[i] = 1 }
+                        }
+                    }
+                    if candidates[i] & 2 != 0 && trimMark[i] == 0 {
+                        var adjBackbone = false
+                        for sy in [-1, 1] {
+                            if y+sy >= 0 && y+sy < h && backbone[(y+sy)*w+x] & 2 != 0 { adjBackbone = true; break }
+                        }
+                        if adjBackbone {
+                            var hRun = 1
+                            for sgn in [-1, 1] {
+                                for k in 1...6 {
+                                    let nx = x + sgn*k
+                                    if nx >= 0 && nx < w && candidates[y*w+nx] != 0 && abs(light(rgb(y*w+nx))-l)<20 { hRun += 1 }
+                                    else { break }
+                                }
+                            }
+                            if hRun <= 3 { trimMark[i] = 1 }
+                        }
+                    }
+                }
+            }
+            for i in 0..<n where trimMark[i] != 0 {
+                candidates[i] &= ~UInt8(4)
+                if edit[i] > 0 { hadContactAmbiguity = true }
+            }
+
+            // Pass 2C: Compact circular dust spot detection (bit 8) + 0-px ridge-occluded lobe handling.
+            let dirs8 = [(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)]
+            for y in 1..<h-1 {
+                if y%16 == 0 { try check() }
+                for x in 1..<w-1 {
+                    let i = y*w+x
+                    guard candidates[i] != 0 else { continue }
+                    let a = rgb(i), l = light(a)
+                    let aSat = sat(a)
+                    var radii = [Int](repeating:0,count:8)
+                    var extL = [Double](repeating:0,count:8)
+                    var extSat = [Double](repeating:0,count:8)
+                    var intSpread = 0.0
+                    var hitRidge = [Bool](repeating:false,count:8)
+                    var closed = 0, ridgeHits = 0
+                    var posCount = 0, negCount = 0
+                    let centerIsRidge = (candidates[i] & 4 != 0) || (backbone[i] != 0)
+                    for (di, (dx, dy)) in dirs8.enumerated() {
+                        var maxIntDiff = 0.0
+                        for r in 1...7 {
+                            let xx = x + r*dx, yy = y + r*dy
+                            guard xx>=0, yy>=0, xx<w, yy<h, legal[yy*w+xx]>0 else { break }
+                            let j = yy*w+xx
+                            let c = rgb(j), z = light(c)
+                            let dz = abs(l - z)
+                            if !centerIsRidge && backbone[j] != 0 && dz < 15.0 {
+                                hitRidge[di] = true
+                                break
+                            }
+                            let thr = spotThr(z)
+                            let desatD = desatDarkDist(a, c)
+                            let effDz = max(dz, desatD)
+                            if desatD < thr && dz <= 14.0 && candidates[j] != 0 && (candidates[j] & 4 == 0) {
+                                maxIntDiff = max(maxIntDiff, dz)
+                                continue
+                            }
+                            if effDz >= thr && maxIntDiff <= max(5.0, effDz * 0.44) {
+                                let prevJ = (yy - dy)*w + (xx - dx)
+                                let prevC = rgb(prevJ)
+                                let stepJump = max(abs(z - light(prevC)), desatDarkDist(prevC, c))
+                                if stepJump >= max(6.0, effDz * 0.62) {
+                                    radii[di] = r; extL[di] = z; extSat[di] = sat(c); closed += 1
+                                    if l > z { posCount += 1 } else { negCount += 1 }
+                                    intSpread = max(intSpread, maxIntDiff)
+                                }
+                                break
+                            }
+                            if dz <= 14.0 {
+                                maxIntDiff = max(maxIntDiff, dz)
+                                if !centerIsRidge && candidates[j] & 4 != 0 { hitRidge[di] = true }
+                                continue
+                            }
+                            break
+                        }
+                        if radii[di] == 0 && hitRidge[di] { ridgeHits += 1 }
+                    }
+                    if closed == 8 && (posCount == 8 || negCount == 8) {
+                        let r = radii[0]
+                        guard r >= 1, r <= 6 else { continue }
+                        guard radii[1] == r && radii[2] == r && radii[3] == r else { continue }
+                        let rd = radii[4]
+                        guard radii[5] == rd && radii[6] == rd && radii[7] == rd else { continue }
+                        let dLo = max(1, Int(floor(Double(max(1, r - 1)) / sqrt(2.0))) + 1)
+                        let dHi = max(dLo, Int(ceil(Double(r) / sqrt(2.0))))
+                        guard rd >= dLo && rd <= dHi else { continue }
+                        let sortedExt = extL.sorted()
+                        let medExt = (sortedExt[3] + sortedExt[4]) * 0.5
+                        let minJump = min(abs(l - sortedExt[0]), abs(l - sortedExt[7]))
+                        let extRange = sortedExt[7] - sortedExt[0]
+                        let coreSpread = min(sortedExt[5] - sortedExt[0], min(sortedExt[6] - sortedExt[1], sortedExt[7] - sortedExt[2]))
+                        let trim7Spread = min(sortedExt[6] - sortedExt[0], sortedExt[7] - sortedExt[1])
+                        let medSat = extSat.sorted()[4]
+                        let strongDesat = aSat <= 24.0 && medSat >= 45.0 && aSat < medSat * 0.45 && negCount == 8 && extRange < 12.0 && intSpread <= 4.0
+                        guard strongDesat || extRange < 26 || (coreSpread < 26 && minJump >= 18) || (extRange < 40 && minJump >= 26 && intSpread <= 14) || (r >= 3 && trim7Spread < 8.0 && minJump >= 9.0 && intSpread <= 2.0) else { continue }
+                        guard aSat < medSat * 0.88 + 4.0 || (aSat < 8.0 && abs(l - medExt) > 95.0) else { continue }
+                        guard r > 1 || (abs(l - medExt) > 95 && (l <= 12 || l >= 243)) else { continue }
+                        if minJump < 16 && !strongDesat {
+                            guard (extRange < 14 || (r >= 3 && trim7Spread < 8.0 && intSpread <= 2.0)) && intSpread <= 4.0 else { continue }
+                        }
+                        let rad2 = Double(r - 1) + 0.55
+                        let lim2 = rad2 * rad2
+                        for v in (1-r)..<r {
+                            for u in (1-r)..<r where Double(u*u + v*v) <= lim2 {
+                                let xx = x + u, yy = y + v
+                                guard xx>=0, yy>=0, xx<w, yy<h else { continue }
+                                let j = yy*w+xx
+                                if candidates[j] != 0 && abs(light(rgb(j)) - l) <= max(5.0, minJump * 0.45) {
+                                    candidates[j] |= 8
+                                }
+                            }
+                        }
+                    } else if !centerIsRidge && ridgeHits >= 1 && closed >= 5 && closed + ridgeHits == 8 && (posCount == closed || negCount == closed) {
+                        var cRadii = [Int]()
+                        for k in 0..<4 where radii[k] > 0 { cRadii.append(radii[k]) }
+                        guard cRadii.count >= 3 else { continue }
+                        let r = cRadii[0]
+                        guard r >= 2, r <= 6, cRadii.allSatisfy({ $0 == r }) else { continue }
+                        let dLo = max(1, Int(floor(Double(r - 1) / sqrt(2.0))) + 1)
+                        let dHi = max(dLo, Int(ceil(Double(r) / sqrt(2.0))))
+                        var dVals = [Int]()
+                        for k in 4..<8 where radii[k] > 0 { dVals.append(radii[k]) }
+                        guard !dVals.isEmpty, dVals.allSatisfy({ $0 == dVals[0] && $0 >= dLo && $0 <= dHi }) else { continue }
+                        var closedExt = [Double]()
+                        for k in 0..<8 where radii[k] > 0 { closedExt.append(extL[k]) }
+                        closedExt.sort()
+                        guard closedExt.last! - closedExt.first! < 20 else { continue }
+                        let medExt = closedExt[closedExt.count / 2]
+                        guard abs(l - medExt) >= 24 else { continue }
+                        if edit[i] > 0 { hadContactAmbiguity = true }
+                        let rad2 = Double(r - 1) + 0.55
+                        let lim2 = rad2 * rad2
+                        for v in (1-r)..<r {
+                            for u in (1-r)..<r where Double(u*u + v*v) <= lim2 {
+                                let xx = x + u, yy = y + v
+                                guard xx>=0, yy>=0, xx<w, yy<h else { continue }
+                                let j = yy*w+xx
+                                if candidates[j] != 0 && backbone[j] == 0 && abs(light(rgb(j)) - l) < 15 {
+                                    candidates[j] &= ~UInt8(4)
+                                    candidates[j] |= 8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !hadContactAmbiguity {
+                outerContact: for y in 1..<h-1 {
+                    for x in 1..<w-1 {
+                        let i = y*w+x
+                        guard edit[i] > 0 else { continue }
+                        if candidates[i] & 4 != 0 {
+                            let l = light(rgb(i))
+                            for (dx, dy) in [(1,0),(-1,0),(0,1),(0,-1)] {
+                                let j = (y+dy)*w + (x+dx)
+                                if candidates[j] & 8 != 0 && abs(light(rgb(j)) - l) < 15 {
+                                    hadContactAmbiguity = true; break outerContact
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if hadContactAmbiguity { advisory = true }
+
+            // Pass 3: Donor interpolation (excluding candidates[] and legal[]==0; clean pixels in selection stay usable).
             try output.withUnsafeMutableBytes { dst in
                 let dest = dst.bindMemory(to:UInt8.self)
+                let gain = 1.0 - pow(1.0 - level, 3.0)
+                let scratchOnly = f.keepRules.contains("scratchOnly")
+                let dustOnly = f.keepRules.contains("dustOnly")
                 for y in 0..<h {
                     if y%4 == 0 { try check() }
                     for x in 0..<w {
                         let i = y*w+x
-                        guard edit[i]>0 else { continue }
+                        guard edit[i] > 0 else { continue }
+                        let shape = candidates[i] & 12
+                        guard shape != 0 else { continue }
+                        if scratchOnly && shape != 4 { continue }
+                        if dustOnly && shape != 8 { continue }
                         let a = rgb(i), l = light(a)
-                        var delta = C.zero
-                        if scratch {
-                            let shape = candidates[i]&12
-                            guard shape != 0, !f.keepRules.contains("scratchOnly") || shape==4,
-                                  !f.keepRules.contains("dustOnly") || shape==8 else { continue }
-                            var sum = C.zero, votes = 0
-                            for (dx,dy) in [(1,0),(0,1),(1,1),(1,-1)] {
-                                let d = dy*w+dx
-                                var pair = C.zero, count = 0
-                                for sign in [-1,1] {
-                                    for r in 1...(manual ? 384:14) {
-                                        let xx = x+r*sign*dx, yy = y+r*sign*dy
-                                        guard xx>=0,xx<w,yy>=0,yy<h else { break }
-                                        let j = i+sign*r*d
-                                        guard legal[j]>0 else { break }
-                                        if candidates[j] != 0 || (manual && edit[j]>0) { continue }
-                                        let c = rgb(j)
-                                        if count==1 && abs(light(pair)-light(c))>24 { break }
-                                        pair += c; count += 1; break
-                                    }
-                                }
-                                if count==2 && abs(l-light(pair)/2)>21 { sum += pair/2;votes += 1 }
-                            }
-                            guard votes>=1 else { continue }
-                            delta = (sum/Double(votes)-a)*(1-pow(1-level,3))
-                        } else {
-                            var sum = C.zero, mass = 0.0, lo = l, hi = l
-                            var edge = false
-                            var bottom = l, top = l
-                            if edges && radius>1 {
-                                for v in max(y-1,0)...min(y+1,h-1) {
-                                    for u in max(x-1,0)...min(x+1,w-1) where legal[v*w+u]>0 {
-                                        let z = light(rgb(v*w+u))
-                                        bottom = min(bottom,z); top = max(top,z)
-                                    }
+                        var sum = C.zero, wSum = 0.0, votes = 0
+                        var fallbackSum = C.zero, fallbackVotes = 0
+                        let maxR = manual ? 32 : 16
+                        for (dx,dy) in [(1,0),(0,1),(1,1),(1,-1)] {
+                            let d = dy*w+dx
+                            var c1 = C.zero, c2 = C.zero
+                            var r1 = 0, r2 = 0
+                            for sign in [-1,1] {
+                                for r in 1...maxR {
+                                    let xx = x + r*sign*dx, yy = y + r*sign*dy
+                                    guard xx>=0, xx<w, yy>=0, yy<h else { break }
+                                    let j = i + sign*r*d
+                                    guard legal[j] > 0 else { break }
+                                    if candidates[j] != 0 { continue }
+                                    if sign < 0 { c1 = rgb(j); r1 = r } else { c2 = rgb(j); r2 = r }
+                                    break
                                 }
                             }
-                            edge = top-bottom>39
-                            let kernel = edge ? stop:range
-                            for row in max(y-radius,0)...min(y+radius,h-1) {
-                                for col in max(x-radius,0)...min(x+radius,w-1) {
-                                    let j = row*w+col
-                                    guard legal[j]>0 else { continue }
-                                    let q = rgb(j), z = light(q)
-                                    let dx = col-x, dy = row-y
-                                    var weight = kernel[Int(abs(z-l)*4)]*spatial[dx*dx+dy*dy]
-                                    if edge && j != i {
-                                        // Suppress cross-edge taps using a short parallel patch.
-                                        for (sx,sy) in [(1,0),(-1,0),(0,1),(0,-1)] {
-                                            guard x+sx>=0,x+sx<w,y+sy>=0,y+sy<h,
-                                                  col+sx>=0,col+sx<w,row+sy>=0,row+sy<h else { continue }
-                                            let d = sy*w+sx
-                                            guard legal[i+d]>0,legal[j+d]>0 else { continue }
-                                            let contrast = abs(light(rgb(i+d))-light(rgb(j+d)))
-                                            if contrast>30 { weight *= 0.24 }
-                                        }
-                                    }
-                                    sum += q*weight; mass += weight
-                                    lo = min(lo,z); hi = max(hi,z)
+                            if r1 > 0 && r2 > 0 {
+                                let l1 = light(c1), l2 = light(c2)
+                                let bgL = (l1 + l2) * 0.5
+                                let thr = max(6.5, min(20.0, 0.19 * bgL + 0.5))
+                                if abs(l1 - l2) <= 26 && abs(l - bgL) >= thr {
+                                    let t = Double(r1) / Double(r1 + r2)
+                                    let interp = c1 * (1.0 - t) + c2 * t
+                                    let invD = 1.0 / Double(r1 + r2)
+                                    sum += interp * invD; wSum += invD; votes += 1
+                                } else if (l - l1) * (l - l2) > 0 && min(abs(l - l1), abs(l - l2)) >= thr {
+                                    let closer = r1 <= r2 ? c1 : c2
+                                    fallbackSum += closer; fallbackVotes += 1
                                 }
-                            }
-                            guard mass>0.001 else { continue }
-                            let diff = sum/mass-a, dy = light(diff)
-                            if mode == "deblur" {
-                                delta = C(repeating:min(hi-l,max(lo-l,-3.2*level*dy)))
-                            } else {
-                                let j = f.base.pixels.rgba
-                                let anchor = Double(Int(j[4*i])+2*Int(j[4*i+1])+Int(j[4*i+2]))/4
-                                let shadow = min(1,max(0,(160-anchor)/120))
-                                let gain = (prefer ? 0.35+0.65*shadow:1)*(1-pow(1-level,3))
-                                let luma = mode == "chroma" ? 0:gain*(texture ? 0.80+0.18*shadow+0.16*level*(1-shadow):1)
-                                let chroma = mode == "luma" ? 0:min(1,gain*1.1)
-                                delta = (diff-dy)*chroma+dy*luma
                             }
                         }
-                        let value = a+delta*blend.inside(i)
+                        let targetColor: C
+                        if votes >= 1 {
+                            targetColor = sum / wSum
+                        } else if fallbackVotes >= 1 {
+                            targetColor = fallbackSum / Double(fallbackVotes)
+                        } else {
+                            continue
+                        }
+                        let delta = (targetColor - a) * gain * blend.inside(i)
+                        let value = a + delta
                         for k in 0..<3 { dest[4*i+k] = byte(value[k]) }
                     }
                 }

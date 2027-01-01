@@ -9,7 +9,7 @@ mkdir -p "$modules"
 export CLANG_MODULE_CACHE_PATH="$modules" SWIFT_MODULECACHE_PATH="$modules"
 [[ $# -eq 0 || ( $# -eq 1 && "$1" == --native-only ) ]] || exit 2
 out=../build
-target="$out/影简-Stage8B3.app"
+target="$out/影简-Stage9B1.app"
 [[ ! -L "$out" && ! -L "$target" ]] || exit 1
 
 # Closed input / output sets. Keep this independent of QA fixtures, including when building from source.
@@ -36,11 +36,11 @@ def plist(p, obj):
     plain(p)
     require(plistlib.dumps(plistlib.loads(p.read_bytes()))==plistlib.dumps(obj),p)
 licenseHash='bcad8123a23c4d6eb4b3db1d3229c5accb76d544c021a8889fffb0f8498c0282'
-hostID='local.yingjian.editor.stage8b3'
+hostID='local.yingjian.editor.stage9b1'
 childID=hostID+'.inference'
-version=dict(CFBundleShortVersionString='0.8.2',CFBundleVersion='17',LSMinimumSystemVersion='13.0')
-host=dict(version,CFBundleDevelopmentRegion='zh_CN',CFBundleDisplayName='影简-Stage8B3',
-          CFBundleExecutable='YingJian',CFBundleIdentifier=hostID,CFBundleName='影简-Stage8B3',
+version=dict(CFBundleShortVersionString='0.9.0',CFBundleVersion='20',LSMinimumSystemVersion='13.0')
+host=dict(version,CFBundleDevelopmentRegion='zh_CN',CFBundleDisplayName='影简-Stage9B1',
+          CFBundleExecutable='YingJian',CFBundleIdentifier=hostID,CFBundleName='影简-Stage9B1',
           CFBundlePackageType='APPL',NSHighResolutionCapable=True,NSPrincipalClass='NSApplication')
 child=dict(version,CFBundleExecutable='YJInference',CFBundleIdentifier=childID,CFBundleName='YJInference',
            CFBundlePackageType='XPC!',XPCService=dict(ServiceType='Application',RunLoopType='dispatch_main'))
@@ -48,9 +48,9 @@ ent={'com.apple.security.app-sandbox':True}
 native="""AICLI AIGenCodec AIGenImage AIHTTP AIKeychain AIPlanner AIStore AITransport Bridge Color ColorRecipe
 Files HighPrecision LayerRender LocalCoordinator LocalRaster LocalResult MainImage MaterialStore ModelStore NativeCubes
 NativeExport PSDCodec Photos PortraitRender PortraitVision PrintPDF Pro Project ProjectDisk ProjectPortableState
-ResultStore TetherCapture TetherStore WatermarkRender main""".split()
-scripts=[k+'.js' for k in 'engine presets pro library match portrait layers ai_parser ai_center ai_panel ai_gen style_engine style_panel extend_panel formats watermark tether print_panel assets local_tools ui'.split()]
-css=[k+'.css' for k in 'style pro library assets portrait layers formats ai_panel style_panel extend_panel ai_gen workspaces local_tools'.split()]
+ResultStore StickerRender TetherCapture TetherStore WatermarkRender main""".split()
+scripts=[k+'.js' for k in 'engine presets pro library match portrait layers ai_parser ai_center ai_panel ai_gen style_engine style_panel extend_panel formats watermark tether print_panel assets local_tools stickers ui'.split()]
+css=[k+'.css' for k in 'style pro library assets portrait layers formats ai_panel style_panel extend_panel ai_gen workspaces local_tools stickers'.split()]
 web=scripts+css+['index.html']
 class Page(HTMLParser):
     def __init__(self):
@@ -146,7 +146,7 @@ elif mode=='signed':
     programs={'Contents/MacOS/YingJian',x+'/Contents/MacOS/YJInference'}
     files=programs|{'Contents/Info.plist','Contents/Resources/LICENSE','Contents/_CodeSignature/CodeResources',
                     x+'/Contents/Info.plist',x+'/Contents/_CodeSignature/CodeResources'}|{'Contents/Resources/web/'+n for n in web}
-    require(len(dirs)==10 and len(files)==42 and stat.S_IMODE(root.stat().st_mode)==0o755,root)
+    require(len(dirs)==10 and len(files)==44 and stat.S_IMODE(root.stat().st_mode)==0o755,root)
     for p in root.rglob('*'):
         key=p.relative_to(root).as_posix()
         if key in dirs:
@@ -187,7 +187,7 @@ audit source
 [[ ! -e "$target" ]] || { echo '已有候选，请先归档。' >&2; exit 1; }
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.yj-build.XXXXXX")
-bundle="$stage/影简-Stage8B3.app"
+bundle="$stage/影简-Stage9B1.app"
 contents="$bundle/Contents"
 xpc="$contents/XPCServices/YJInference.xpc"
 mkdir -p "$contents/MacOS" "$contents/Resources/web" "$xpc/Contents/MacOS"

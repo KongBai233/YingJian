@@ -47,6 +47,7 @@ enum ProjectStatePrivacy {
         "assetindex", "repository", "thumbcache"
     ]
     static let materialBackgroundName = "素材背景.png"
+    static let materialStickerName = "素材贴纸.png"
     private static let materialAssetKeys: Set<String> = ["id", "name", "sha256", "width", "height"]
 
     private static let privateKeys: Set<String> = [
@@ -62,10 +63,17 @@ enum ProjectStatePrivacy {
 
     static func localState(_ raw: Object) throws -> Object {
         var references = [String: BackgroundAssetRef]()
-        return try localState(raw, backgrounds: &references)
+        var stickers = [String: StickerAssetRef]()
+        return try localState(raw, backgrounds: &references, stickers: &stickers)
     }
 
     static func localState(_ input: Object, backgrounds: inout [String: BackgroundAssetRef]) throws -> Object {
+        var stickers = [String: StickerAssetRef]()
+        return try localState(input, backgrounds: &backgrounds, stickers: &stickers)
+    }
+
+    static func localState(_ input: Object, backgrounds: inout [String: BackgroundAssetRef],
+                           stickers: inout [String: StickerAssetRef]) throws -> Object {
         try checkColor(input)
         let raw = try withoutAI(input, depth: 0) as? Object ?? [:]
         var state = raw.filter { !privateField($0.key) }
@@ -79,7 +87,7 @@ enum ProjectStatePrivacy {
             state["photos"] = try photos.map { photo in
                 // Imported source details come from Photos after checking the original.
                 let edits = photo.filter { !decodedPhotoKeys.contains($0.key) }
-                var cleaned = try editingSteps(edits, depth: 0, backgrounds: &backgrounds) as? Object ?? edits
+                var cleaned = try editingSteps(edits, depth: 0, backgrounds: &backgrounds, stickers: &stickers) as? Object ?? edits
                 for key in photoKeys {
                     guard let value = photo[key] else { continue }
                     guard value is [Any] || value is Object || value is NSNull else {
@@ -92,7 +100,7 @@ enum ProjectStatePrivacy {
         }
         // Versions, Records and queued jobs can carry the same render settings as a history step.
         if let batches = raw["batches"] {
-            state["batches"] = try editingSteps(batches, depth: 0, backgrounds: &backgrounds)
+            state["batches"] = try editingSteps(batches, depth: 0, backgrounds: &backgrounds, stickers: &stickers)
         }
         if let jobs = raw["jobs"] as? [Object] {
             state["jobs"] = try jobs.map { job in
@@ -111,11 +119,11 @@ enum ProjectStatePrivacy {
                         }
                     }
                 }
-                return try editingSteps(options, depth: 0, backgrounds: &backgrounds)
+                return try editingSteps(options, depth: 0, backgrounds: &backgrounds, stickers: &stickers)
             }
         }
         for (key, value) in state where !["photos", "batches", "jobs"].contains(key) {
-            state[key] = try editingSteps(value, depth: 0, backgrounds: &backgrounds)
+            state[key] = try editingSteps(value, depth: 0, backgrounds: &backgrounds, stickers: &stickers)
         }
         return state
     }
@@ -150,15 +158,20 @@ enum ProjectStatePrivacy {
                               let v = object["v"] as? [Any], v.count == 10,
                               v.allSatisfy({ ResultRaster.integer($0).map { (-100...100).contains($0) } == true }),
                               let reference = ref as? Object,
-                              Set(pro.keys).isSubset(of: editKeys.union(["lut", "generated", "psdLayers"]))
+                              Set(pro.keys).isSubset(of: editKeys.union(["lut", "generated", "psdLayers", "stickers"]))
                         else { throw invalid }
                         let assets = try ResultReference.check(reference, origin: origin)
                         if reference["lockAsset"] != nil {
+                            if let rawStickers = pro["stickers"], !(rawStickers is NSNull) {
+                                guard let items = rawStickers as? [Any], items.isEmpty else {
+                                    throw AIError("UNSUPPORTED", "含持久保护区的本地处理步骤不能叠加贴纸。")
+                                }
+                            }
                             // Legacy colour, geometry and scene effects cannot safely render over a
                             // baked lock. Adding explicit protection marks alone does not repaint.
                             guard v.allSatisfy({ ResultRaster.integer($0) == 0 }),
                                   object["layer"] == nil || object["layer"] is NSNull,
-                                  Set(pro.keys).isSubset(of: ["protect"]) else { throw invalid }
+                                  Set(pro.keys).isSubset(of: ["protect", "stickers"]) else { throw invalid }
                         }
                         found.append(ResultUse(photoID: id, location: location, reference: reference, assets: assets))
                         try walk(pro, at: path + [key], owner: id, location: location)
@@ -218,8 +231,9 @@ enum ProjectStatePrivacy {
     // value with the saved one without trusting transient or private fields.
     static func canonicalPro(_ pro: Object) throws -> Data {
         var references = [String: BackgroundAssetRef]()
+        var stickers = [String: StickerAssetRef]()
         let clean = try withoutAI(["pro": pro], depth: 0)
-        guard let step = try editingSteps(clean, depth: 0, backgrounds: &references) as? Object,
+        guard let step = try editingSteps(clean, depth: 0, backgrounds: &references, stickers: &stickers) as? Object,
               let result = step["pro"] as? Object, JSONSerialization.isValidJSONObject(result)
         else { throw AIError.invalid }
         return try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
@@ -314,7 +328,8 @@ enum ProjectStatePrivacy {
     }
 
     private static func editingSteps(_ value: Any, depth: Int,
-                                     backgrounds: inout [String: BackgroundAssetRef]) throws -> Any {
+                                     backgrounds: inout [String: BackgroundAssetRef],
+                                     stickers: inout [String: StickerAssetRef]) throws -> Any {
         guard depth <= 32 else { throw Failure("工程记录嵌套过深，无法保存或恢复。") }
         if var object = value as? Object {
             if var pro = object["pro"] as? Object {
@@ -333,6 +348,29 @@ enum ProjectStatePrivacy {
                         if let asset = try AIGenImage.asset(val) {
                             try registerBackground(asset, into: &backgrounds)
                         }
+                    } else if key == "stickers" {
+                        if val is NSNull {
+                            pro.removeValue(forKey: "stickers")
+                            continue
+                        }
+                        let items = try StickerRender.parseList(val)
+                        if items.isEmpty {
+                            pro.removeValue(forKey: "stickers")
+                            continue
+                        }
+                        var normalized = [Object]()
+                        normalized.reserveCapacity(items.count)
+                        for item in items {
+                            let ref = item.assetRef
+                            try registerSticker(ref, into: &stickers)
+                            normalized.append([
+                                "id": item.id, "assetId": item.assetId, "sha256": item.sha256,
+                                "name": item.name, "width": item.width, "height": item.height,
+                                "x": item.x, "y": item.y, "scale": item.scale,
+                                "rotation": item.rotation, "opacity": item.opacity, "visible": item.visible
+                            ])
+                        }
+                        pro["stickers"] = normalized
                     } else if key == "psdLayers" {
                         // Pass the original edit through strict layer validation before any redaction.
                         layerSettings[key] = val
@@ -360,15 +398,26 @@ enum ProjectStatePrivacy {
                     continue
                 }
                 if let child = object[key] {
-                    object[key] = try editingSteps(child, depth: depth + 1, backgrounds: &backgrounds)
+                    object[key] = try editingSteps(child, depth: depth + 1, backgrounds: &backgrounds, stickers: &stickers)
                 }
             }
             return object
         }
         if let list = value as? [Any] {
-            return try list.map { try editingSteps($0, depth: depth + 1, backgrounds: &backgrounds) }
+            return try list.map { try editingSteps($0, depth: depth + 1, backgrounds: &backgrounds, stickers: &stickers) }
         }
         return value
+    }
+
+    private static func registerSticker(_ ref: StickerAssetRef,
+                                        into references: inout [String: StickerAssetRef]) throws {
+        if let previous = references[ref.id] {
+            guard previous == ref else {
+                throw AIError("ASSET_INVALID", "工程的贴纸资产表与编辑记录不符，已拒绝。")
+            }
+            return
+        }
+        references[ref.id] = ref
     }
 
     private static func checkSceneEdit(_ value: Any, key: String,
@@ -514,7 +563,7 @@ enum ProjectStatePrivacy {
         if let object = value as? Object {
             var result: Object = [:]
             for (key, child) in object where !privateField(key) {
-                if key == "localResult" || key == "generated" {
+                if key == "localResult" || key == "generated" || key == "stickers" {
                     // A ProjectDocument validates the closed schema before projecting it.
                     if field == "pro" { result[key] = child }
                 } else {
@@ -543,6 +592,10 @@ enum ProjectStatePrivacy {
                     continue
                 }
                 if key == "localResult", field == "pro" {
+                    result[key] = child
+                    continue
+                }
+                if key == "stickers", field == "pro" {
                     result[key] = child
                     continue
                 }

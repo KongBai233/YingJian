@@ -130,9 +130,18 @@
     transparentPixels:'全透明',semiTransparentBlockedPixels:'半透明保护',manualBlockedPixels:'手动保护',
     lockedPixels:'已有锁区',autoFaceBlockedPixels:'自动人脸保护',
   };
+  const adjacentContact = 'adjacentContact';
+  const adjacentContactMessage = '检测到同色接触的划痕与污点融合区域，自动模式无法可靠分离。建议改用「选区」限定目标，或用「保护笔」锁定无需修改的部位。';
+  const isScratch = step => step?.task==='restore' && step.params?.mode==='scratch';
   function checkedDiagnosis(d,width,height,step) {
-    if (!exact(d,['step','width','height','reason','selected','editable','partial',...Object.keys(blockedCounts),
-      'autoFaceOverlapPixels','autoFaceBoxes','boxesTruncated']) ||
+    if (!d) return false;
+    const keys=['step','width','height','reason','selected','editable','partial',...Object.keys(blockedCounts),
+      'autoFaceOverlapPixels','autoFaceBoxes','boxesTruncated'];
+    if (Object.hasOwn(d,'advisory')) {
+      if (d.advisory!==adjacentContact || !(d.editable>0)) return false;
+      keys.push('advisory');
+    }
+    if (!exact(d,keys) ||
         !validSize(width,height) || d.width!==width || d.height!==height || d.step!==step ||
         !Number.isInteger(step) || step<1 || step>12) return false;
     const area=width*height, buckets=Object.keys(blockedCounts).map(key=>d[key]);
@@ -157,11 +166,12 @@
       d.autoFaceOverlapPixels===d.selected?'autoFaceAll':d.autoFaceOverlapPixels?'mixedAll':'otherAll';
     return d.reason===reason || d.editable>0 && d.reason==='noContext';
   }
-  function checkedError(reply,binding,size) {
+  function checkedError(reply,binding,size,steps) {
     const code=replyError(reply).code;
     const d=reply?.details;
     const structured=code==='EMPTY_SELECTION' || code==='NO_CONTEXT';
     if (structured && (!sameBinding(binding,reply) || !checkedDiagnosis(d,size?.w??d?.width,size?.h??d?.height,d?.step) ||
+        (steps && Object.hasOwn(d,'advisory') && !isScratch(steps[d.step-1])) ||
         (code==='NO_CONTEXT' ? d.reason!=='noContext' : d.editable!==0))) return {ok:false,code:'ANALYSIS_FAILED',message:ERRORS.ANALYSIS_FAILED};
     if (code==='COPY_REQUIRED' && !sameBinding(binding,reply)) return {ok:false,code:'STALE',message:ERRORS.STALE};
     return {ok:false,code,message:ERRORS[code],...(structured?{details:d}:{}),
@@ -179,13 +189,14 @@
         ['insufficientSupport','notPeriodic','poorFit'].includes(t.skipReason) : !Object.hasOwn(reply,'texture');
     const algo=steps.length>1?'plan-v1':first.task==='adjust'?'adjust-v1':algorithmFor(first.task,first.engine,first.params?.mode);
     const label=t?.applied?periodicLabel:planLabel(steps);
-    const details=first.task==='upscale'?[]:reply.details;
+    const details=first.task==='upscale' && !Object.hasOwn(reply,'details')?[]:reply.details;
     if (!sameBinding(binding,reply) || !uuid(reply.previewId) || (planId && reply.planId!==planId) ||
         reply.engine!==(steps.length>1?'classic':first.engine??'classic') || reply.algorithm!==algo || reply.label!==label ||
         !validSize(baseWidth,baseHeight) || !validSize(width,height) || width!==baseWidth*scale || height!==baseHeight*scale ||
         !validTexture || !Array.isArray(reply.warnings) || reply.warnings.some(w=>!WARNINGS.has(w)) ||
         !Array.isArray(details) || details.length!==(first.task==='upscale'?0:steps.length) ||
-        !details.every((d,i)=>checkedDiagnosis(d,baseWidth,baseHeight,i+1) && ['clear','partial'].includes(d.reason)) ||
+        !details.every((d,i)=>checkedDiagnosis(d,baseWidth,baseHeight,i+1) && ['clear','partial'].includes(d.reason) &&
+          (!Object.hasOwn(d,'advisory') || isScratch(steps[i]))) ||
         reply.selected!==(details[0]?.selected??0) || reply.editable!==(details[0]?.editable??0)) throw Error('preview metadata');
     const [beforeImage,afterImage]=await Promise.all([image(reply.before),image(reply.after)]);
     const factor=Math.min(1,1600/Math.max(width,height));
@@ -255,7 +266,9 @@
     };
   }
   function diagnosisCard(d,show,toggle,adjust) {
-    const title=d.reason==='autoFaceAll'?'自动人脸保护覆盖了整个选区':
+    const adjacent=d.advisory===adjacentContact;
+    const title=d.reason==='noContext' && adjacent?'同色接触的划痕与污点无法自动分离':
+      d.reason==='autoFaceAll'?'自动人脸保护覆盖了整个选区':
       d.reason==='mixedAll'?'多项保护覆盖了整个选区':
       d.reason==='noContext'?'未找到可靠的参考区域或修复点':
       d.autoFaceOverlapPixels?'自动人脸保护覆盖了部分选区':'当前选区无法完整处理';
@@ -265,6 +278,10 @@
     card.setAttribute('role',d.editable?'status':'alert');
     const summary=el('p','选中 '+d.selected+' 个像素 · 可处理 '+d.editable+' 个像素','tiny');
     card.append(el('strong',title),summary);
+    if (adjacent) {
+      card.dataset.code='adjacent-contact';
+      card.append(el('p',adjacentContactMessage));
+    }
     if (d.autoFaceOverlapPixels) {
       card.append(el('p','与自动人脸保护重叠 '+d.autoFaceOverlapPixels+' 个像素','tiny'));
       const control=button('local-face-toggle',show?'隐藏标记':'查看保护范围',toggle);
@@ -283,8 +300,10 @@
     }
     for (const [key,name] of Object.entries(blockedCounts))
       if (d[key]) card.append(el('p',name+'拦截 '+d[key]+' 个像素','tiny'));
-    if (adjust) card.append(el('p','请缩小选区，或将目标移到保护框外。','tiny'),
-      button('local-adjust-selection','调整选区',adjust));
+    if (adjust) {
+      if (!adjacent || d.autoFaceOverlapPixels) card.append(el('p','请缩小选区，或将目标移到保护框外。','tiny'));
+      card.append(button('local-adjust-selection','调整选区',adjust));
+    }
     return card;
   }
   const layer = ops => ops.length ? {ops} : {};
@@ -738,7 +757,7 @@
         const reply=await call('localPreview',request);
         if (!current() || flight!==job) return;
         if (reply?.ok!==true) {
-          error=checkedError(reply,binding,size);
+          error=checkedError(reply,binding,size,[request]);
           showFaces=!!error.details?.autoFaceOverlapPixels && !error.details.editable;
           if (['MODEL_MISSING','MODEL_INVALID'].includes(error.code)) {
             ++catalogSequence;catalogState='unknown';models={};
@@ -1437,7 +1456,16 @@
         card.append(el('p','未启用周期校正，保留原模型结果。'+reasons[candidate.texture.skipReason]+'。','notice'));
       }
       const partial=candidate.details.some(d=>d.partial);
-      for (const d of candidate.details.filter(d=>d.partial)) card.append(diagnosisCard(d,showFaces,toggleFaces,adjustSelection));
+      const adjacent=candidate.details.some(d=>d.advisory===adjacentContact);
+      for (const d of candidate.details) {
+        if (d.partial) card.append(diagnosisCard(d,showFaces,toggleFaces,adjustSelection));
+        else if (d.advisory===adjacentContact) {
+          const notice=el('section',null,'notice');
+          notice.dataset.code='adjacent-contact';
+          notice.append(el('p',adjacentContactMessage),button('local-adjust-selection','调整选区',adjustSelection));
+          card.append(notice);
+        }
+      }
       if (!enhanced()) {
         const state=statusFor(task);
         if (task==='upscale' && scale!==3)
@@ -1457,7 +1485,7 @@
         }
       }
       root.append(card);
-      const confirm=button('local-apply',partial?'仅应用可处理区域':'应用 ⌘↵',apply);
+      const confirm=button('local-apply',partial?'仅应用可处理区域':adjacent?'应用':'应用 ⌘↵',apply);
       confirm.classList.add('main');action.classList.add('yj-local-confirm');
       action.append(button('local-cancel','取消',cancel),confirm);root.append(action);
     }
@@ -1472,6 +1500,7 @@
       const eat=()=>{event.preventDefault();event.stopImmediatePropagation();};
       if (event.key==='Escape' && (flight || candidate) && !applying) {eat();cancel();return;}
       if ((event.metaKey || event.ctrlKey) && event.key==='Enter' && !typing && !blocked()) {
+        if (candidate?.details.some(d=>d.advisory)) {eat();return;}
         if (candidate?.details.some(d=>d.partial) || candidate?.warnings.length) return;
         eat();if (candidate) void apply();else void preview();return;
       }

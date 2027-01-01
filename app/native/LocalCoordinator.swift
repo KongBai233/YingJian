@@ -30,7 +30,7 @@ enum LocalFailure {
         return result
     }
     static func response(_ error: Error) -> Object {
-        let raw = (error as? AIError)?.code ?? "STORAGE"
+        let raw = error is FatalIsolation ? "ISOLATION" : ((error as? AIError)?.code ?? "STORAGE")
         let code = messages[raw] != nil ? raw : "INVALID"
         return ["ok":false,"code":code,"message":messages[code]!,
                 "retryable":["BUSY","TIMEOUT","WORKER_EXIT","RESOURCE","STORAGE","MODEL_MISSING","MODEL_INVALID"].contains(code)]
@@ -39,16 +39,33 @@ enum LocalFailure {
     static let busy = error("BUSY")
 }
 
+// Genuine signature, sandbox, peer-identity, wire-integrity or reclaim violations (S1-S4).
+// Always forces permanent fail-closed lockout until host restart; never used for transient WORKER_EXIT.
+private struct FatalIsolation: Error {}
+
 // Only an authenticated task port, audit token and pinned signature together authorize reclamation.
 // The task port becomes a dead name at exit even when the numeric PID is immediately reused.
 private final class InferencePeer {
+    enum BindState { case pending, bound, dead }
     private var port: mach_port_t = 0
     private var token = audit_token_t()
     private let expected: SecRequirement
     private let executable: String
     let requirement: String
-    private static let isolation = LocalFailure.isolation
 
+    private static func isDead(_ task: mach_port_t) -> Bool {
+        var type: mach_port_type_t = 0
+        return mach_port_type(mach_task_self_,task,&type) == KERN_SUCCESS &&
+            (type & (1 << (16 + MACH_PORT_RIGHT_DEAD_NAME))) != 0
+    }
+    private static func isProcessDeadOrZombie(_ pid: pid_t) -> Bool {
+        if kill(pid,0) != 0 && errno == ESRCH { return true }
+        var bsd = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let n = proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&bsd,size)
+        if n <= 0 { return kill(pid,0) != 0 && errno == ESRCH }
+        return bsd.pbi_status == UInt32(SZOMB)
+    }
     private static func signature(_ url: URL, id: String, executable: String, sandbox: Bool) throws -> (String,SecRequirement) {
         var code: SecStaticCode?, info: CFDictionary?, requirement: SecRequirement?
         let path = url.appendingPathComponent("Contents/MacOS/" + executable)
@@ -58,32 +75,28 @@ private final class InferencePeer {
               SecCodeCopySigningInformation(code,SecCSFlags(rawValue:kSecCSSigningInformation),&info) == errSecSuccess,
               let data = info as? Object, data[kSecCodeInfoIdentifier as String] as? String == id,
               (data[kSecCodeInfoMainExecutable as String] as? URL)?.path == path.path,
-              let hash = data[kSecCodeInfoUnique as String] as? Data, hash.count == 20 else { throw isolation }
+              let hash = data[kSecCodeInfoUnique as String] as? Data, hash.count == 20 else { throw FatalIsolation() }
         let ent = data[kSecCodeInfoEntitlementsDict as String] as? Object ?? [:]
         if sandbox {
             guard ent.count == 1, let flag = ent["com.apple.security.app-sandbox"] as? NSNumber,
-                  CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { throw isolation }
-        } else if !ent.isEmpty { throw isolation }
+                  CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { throw FatalIsolation() }
+        } else if !ent.isEmpty { throw FatalIsolation() }
         let value = "identifier \"\(id)\" and cdhash H\"\(hash.map { String(format:"%02x",$0) }.joined())\""
-        guard SecRequirementCreateWithString(value as CFString,[],&requirement) == errSecSuccess, let requirement else { throw isolation }
+        guard SecRequirementCreateWithString(value as CFString,[],&requirement) == errSecSuccess, let requirement else { throw FatalIsolation() }
         return (value,requirement)
     }
     init() throws {
         let root = Bundle.main.bundleURL
         let child = root.appendingPathComponent("Contents/XPCServices/YJInference.xpc")
         var host: SecCode?
-        let (_,hostRequirement) = try Self.signature(root,id:"local.yingjian.editor.stage8b3",executable:"YingJian",sandbox:false)
+        let (_,hostRequirement) = try Self.signature(root,id:"local.yingjian.editor.stage9b1",executable:"YingJian",sandbox:false)
         guard SecCodeCopySelf([],&host) == errSecSuccess, let host,
-              SecCodeCheckValidity(host,[],hostRequirement) == errSecSuccess else { throw Self.isolation }
+              SecCodeCheckValidity(host,[],hostRequirement) == errSecSuccess else { throw FatalIsolation() }
         (requirement,expected) = try Self.signature(child,id:YJWire.service,executable:"YJInference",sandbox:true)
         executable = child.appendingPathComponent("Contents/MacOS/YJInference").path
     }
     var bound: Bool { port != 0 }
-    var exited: Bool {
-        var type: mach_port_type_t = 0
-        return bound && mach_port_type(mach_task_self_,port,&type) == KERN_SUCCESS &&
-            (type & (1 << (16 + MACH_PORT_RIGHT_DEAD_NAME))) != 0
-    }
+    var exited: Bool { bound && Self.isDead(port) }
     private func verified() -> Bool {
         var guest: SecCode?
         var path = [CChar](repeating:0,count:4096)
@@ -92,21 +105,45 @@ private final class InferencePeer {
             SecCodeCopyGuestWithAttributes(nil,attrs,[],&guest) == errSecSuccess &&
             guest.map { SecCodeCheckValidity($0,[],expected) == errSecSuccess } == true
     }
-    func bind(_ connection: NSXPCConnection) throws {
-        guard !bound else { return }
+    func bind(_ connection: NSXPCConnection) throws -> BindState {
+        if bound { return exited ? .dead : .bound }
         let pid = connection.processIdentifier
-        if pid <= 0 { return }
+        if pid <= 0 { return .pending }
+        guard pid != getpid() else { throw FatalIsolation() }
         var task: mach_port_t = 0
-        guard pid != getpid(), task_name_for_pid(mach_task_self_,pid,&task) == KERN_SUCCESS else { throw Self.isolation }
+        if task_name_for_pid(mach_task_self_,pid,&task) != KERN_SUCCESS {
+            let waitLimit = DispatchTime.now() + .milliseconds(500)
+            while true {
+                if Self.isProcessDeadOrZombie(pid) { return .dead }
+                if DispatchTime.now() >= waitLimit { throw FatalIsolation() }
+                Thread.sleep(forTimeInterval:0.005)
+            }
+        }
         var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size/4)
         let status = withUnsafeMutablePointer(to:&token) { p in
             p.withMemoryRebound(to:integer_t.self,capacity:8) { task_info(task,task_flavor_t(TASK_AUDIT_TOKEN),$0,&count) }
         }
-        guard status == KERN_SUCCESS, count == 8, verified(), connection.processIdentifier == pid else {
+        guard status == KERN_SUCCESS, count == 8, verified() else {
+            let grace = DispatchTime.now() + .milliseconds(50)
+            while true {
+                if Self.isDead(task) || Self.isProcessDeadOrZombie(pid) {
+                    mach_port_deallocate(mach_task_self_,task)
+                    return .dead
+                }
+                if DispatchTime.now() >= grace {
+                    mach_port_deallocate(mach_task_self_,task)
+                    throw FatalIsolation()
+                }
+                Thread.sleep(forTimeInterval:0.005)
+            }
+        }
+        let currentPID = connection.processIdentifier
+        if currentPID > 0 && currentPID != pid {
             mach_port_deallocate(mach_task_self_,task)
-            throw Self.isolation
+            throw FatalIsolation()
         }
         port = task
+        return exited ? .dead : .bound
     }
     func forceStop() {
         guard bound, !exited, verified() else { return }
@@ -186,7 +223,9 @@ final class InferenceClient {
     func cleanBeforeRemoval(id:String) throws {
         guard connection == nil, model == 0, let index = TrustedModels.ids.firstIndex(of:id) else { throw AIError.invalid }
         try connect(index:index,archive:nil)
-        guard close(swept:true) else { throw LocalFailure.isolation }
+        let outcome = close(swept:true)
+        if outcome == .fatal { throw FatalIsolation() }
+        if outcome == .transient { throw LocalFailure.error("WORKER_EXIT") }
     }
 
     private func connect(index:Int,archive:Data?) throws {
@@ -200,66 +239,85 @@ final class InferenceClient {
         deadline = .now() + .seconds(300)
         do {
             guard nonce.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault,16,$0.baseAddress!) }) == errSecSuccess
-            else { throw LocalFailure.isolation }
+            else { throw FatalIsolation() }
             let peer = try InferencePeer()
             self.peer = peer
             try status()
             let c = NSXPCConnection(serviceName:YJWire.service)
             c.remoteObjectInterface = NSXPCInterface(with:YJInferenceProtocol.self)
             c.setCodeSigningRequirement(peer.requirement)
-            c.interruptionHandler = { [weak c,interrupted] in
+            // Keep connection intact until close() inspects processIdentifier to classify T1 vs S2.
+            c.interruptionHandler = { [interrupted] in
                 interrupted.resolve(.failure(LocalFailure.error("WORKER_EXIT")))
-                c?.invalidate()
             }
-            c.invalidationHandler = { [interrupted] in interrupted.resolve(.failure(LocalFailure.error("WORKER_EXIT"))) }
+            c.invalidationHandler = { [interrupted] in
+                interrupted.resolve(.failure(LocalFailure.error("WORKER_EXIT")))
+            }
             connection = c
             c.resume()
             if let archive { _ = try exchange(.load,archive,.ready,60) }
             else { _ = try exchange(.cancel,Data(),.cancelled,60) }
         } catch {
-            if connection == nil { release(safe:true) }
-            else {
+            let fatal = error is FatalIsolation
+            if connection == nil {
+                release(safe:!fatal)
+            } else {
                 let code = (error as? AIError)?.code
-                guard close(cancel:archive != nil && code == "CANCELLED", busy:code == "BUSY")
-                else { throw LocalFailure.isolation }
+                let outcome = close(cancel:archive != nil && code == "CANCELLED",
+                                    swept:archive == nil, busy:code == "BUSY", fatal:fatal)
+                if outcome == .fatal { throw recovering ? (FatalIsolation() as Error) : LocalFailure.isolation }
             }
-            throw error
+            throw (fatal && !recovering) ? LocalFailure.isolation : error
         }
     }
     static func decodeReply(_ data:Data, op:YJWire.Op, model:UInt8, nonce:Data, sequence:UInt32) throws -> Data {
         guard let r = try? YJWire.parse(data), r.model == model, r.sequence == sequence, r.nonce == nonce else {
-            throw LocalFailure.isolation
+            throw FatalIsolation()
         }
         if r.op == .error, r.body.count <= 16, let code = String(data:r.body,encoding:.ascii),
            ["BUSY","MODEL_INVALID","UNSUPPORTED","ISOLATION","RESOURCE","WORKER_EXIT","TIMEOUT","CANCELLED"].contains(code) {
+            if code == "ISOLATION" { throw FatalIsolation() }
             throw LocalFailure.error(code)
         }
-        guard r.op == op else { throw LocalFailure.isolation }
+        guard r.op == op else { throw FatalIsolation() }
         if op == .output {
             do { try YJWire.checkTensor(r.body,model:model,output:true) } catch { throw LocalFailure.error("MODEL_INVALID") }
-        } else if !r.body.isEmpty { throw LocalFailure.isolation }
+        } else if !r.body.isEmpty { throw FatalIsolation() }
         return r.body
     }
     private func exchange(_ op:YJWire.Op,_ body:Data,_ expected:YJWire.Op,_ seconds:Int) throws -> Data {
         try status()
         let limit = min(deadline,DispatchTime.now() + .seconds(seconds))
-        guard let c = connection, let peer, !peer.exited, sequence < UInt32.max-1 else { throw LocalFailure.isolation }
+        guard let c = connection, let peer, sequence < UInt32.max-1 else { throw FatalIsolation() }
+        if peer.exited { throw LocalFailure.error("WORKER_EXIT") }
         let serial = op == .cancel ? UInt32.max : sequence
         let data = try YJWire.frame(op,model:model,nonce:nonce,sequence:serial,body:body)
         let reply = InferenceReply()
         guard let remote = c.remoteObjectProxyWithErrorHandler({ _ in
             reply.resolve(.failure(LocalFailure.error("WORKER_EXIT")))
-        }) as? YJInferenceProtocol else { throw LocalFailure.isolation }
+        }) as? YJInferenceProtocol else { throw FatalIsolation() }
         sent = true
         remote.exchange(data) { reply.resolve(.success($0)) }
         while true {
-            try peer.bind(c)
+            if try peer.bind(c) == .dead { throw LocalFailure.error("WORKER_EXIT") }
             try check()
             if stop.poll() != nil { throw AIError.cancelled }
             guard DispatchTime.now() < limit else { throw AIError.timeout }
             if let result = reply.poll() {
                 let out = try Self.decodeReply(result.get(),op:expected,model:model,nonce:nonce,sequence:serial)
-                guard peer.bound, expected == .finished || expected == .cancelled || !peer.exited else { throw LocalFailure.isolation }
+                if !peer.bound {
+                    switch try peer.bind(c) {
+                    case .bound: break
+                    case .dead:
+                        if expected != .finished && expected != .cancelled { throw LocalFailure.error("WORKER_EXIT") }
+                    case .pending:
+                        if interrupted.poll() != nil { throw LocalFailure.error("WORKER_EXIT") }
+                        throw FatalIsolation()
+                    }
+                }
+                if peer.bound, expected != .finished && expected != .cancelled && peer.exited {
+                    throw LocalFailure.error("WORKER_EXIT")
+                }
                 sequence += 1
                 return out
             }
@@ -273,7 +331,11 @@ final class InferenceClient {
             try YJWire.checkTensor(tensor,model:model,output:false)
             return try exchange(.tile,tensor,.output,30)
         } catch {
-            if !close(cancel:(error as? AIError)?.code == "CANCELLED") { throw LocalFailure.isolation }
+            let fatal = error is FatalIsolation
+            if close(cancel:(error as? AIError)?.code == "CANCELLED",fatal:fatal) == .fatal {
+                throw LocalFailure.isolation
+            }
+            if fatal { throw LocalFailure.isolation }
             throw error is YJWire.Invalid ? LocalFailure.error("MODEL_INVALID") : error
         }
     }
@@ -281,8 +343,9 @@ final class InferenceClient {
         guard ready else { throw LocalFailure.isolation }
         do { _ = try exchange(.finish,Data(),.finished,1) }
         catch {
-            if !close() { throw LocalFailure.isolation }
-            throw error
+            let fatal = error is FatalIsolation
+            if close(fatal:fatal) == .fatal { throw LocalFailure.isolation }
+            throw fatal ? LocalFailure.isolation : error
         }
         // v2 finished is already a clean terminal acknowledgement.
         connection?.invalidate()
@@ -291,54 +354,99 @@ final class InferenceClient {
     // Called by the owner on every exit. interrupt() is safe from any queue.
     func interrupt() { stop.resolve(.failure(AIError.cancelled)) }
     func cancel() { interrupt(); _ = close(cancel:true) }
-    private func cancelAndDrain(_ c:NSXPCConnection,_ peer:InferencePeer,_ limit:DispatchTime) -> Bool {
+    private func cancelAndDrain(_ c:NSXPCConnection,_ peer:InferencePeer,_ limit:DispatchTime) throws -> Bool {
         let ack = InferenceReply()
         guard interrupted.poll() == nil, !peer.exited,
               let packet = try? YJWire.frame(.cancel,model:model,nonce:nonce,sequence:UInt32.max,body:Data()),
-              let proxy = c.remoteObjectProxyWithErrorHandler({ _ in ack.resolve(.failure(LocalFailure.isolation)) })
+              let proxy = c.remoteObjectProxyWithErrorHandler({ _ in ack.resolve(.failure(LocalFailure.error("WORKER_EXIT"))) })
                   as? YJInferenceProtocol else { return false }
         proxy.exchange(packet) { ack.resolve(.success($0)) }
         while .now() < limit && !peer.exited {
-            do {
-                try peer.bind(c)
-                if let result = ack.poll() {
+            if try peer.bind(c) == .dead { return false }
+            if let result = ack.poll() {
+                do {
                     _ = try Self.decodeReply(result.get(),op:.cancelled,model:model,nonce:nonce,sequence:UInt32.max)
                     return peer.bound
-                }
-            } catch { return false }
+                } catch is FatalIsolation { throw FatalIsolation() }
+                catch { return false }
+            }
             if interrupted.poll() != nil { break }
             ack.wait(until:limit)
         }
         return false
     }
 
-    private func close(cancel:Bool = false, swept:Bool = false, busy:Bool = false) -> Bool {
-        guard let c = connection, let peer else { return true }
+    private enum CloseOutcome { case ok, transient, fatal }
+
+    private func close(cancel:Bool = false, swept:Bool = false, busy:Bool = false, fatal:Bool = false) -> CloseOutcome {
+        guard let c = connection, let peer else { return .ok }
         let limit = DispatchTime.now() + .seconds(1)
-        if !sent || (cancel && cancelAndDrain(c,peer,limit)) {
+        var fatalError = fatal
+        if !fatalError && !sent {
             c.invalidate()
             release(safe:true)
-            return true
+            return .ok
+        }
+        if !fatalError && cancel {
+            do {
+                if try cancelAndDrain(c,peer,limit) {
+                    c.invalidate()
+                    release(safe:true)
+                    return .ok
+                }
+            } catch is FatalIsolation {
+                fatalError = true
+            } catch {}
         }
         // A cancel-only acknowledgement requires exit too. Failed sessions never re-enter the pool.
-        if !peer.bound { try? peer.bind(c) }
+        var unboundConfirmedDeadOrIdle = false
+        if !peer.bound {
+            do {
+                let state = try peer.bind(c)
+                if state != .bound { unboundConfirmedDeadOrIdle = true }
+            } catch {
+                fatalError = true
+            }
+        }
         c.invalidate()
-        while !peer.exited && DispatchTime.now() < limit { Thread.sleep(forTimeInterval:0.005) }
-        let forced = !peer.exited
-        if forced {
-            peer.forceStop()
-            let end = DispatchTime.now() + .seconds(1)
-            while !peer.exited && DispatchTime.now() < end { Thread.sleep(forTimeInterval:0.01) }
+        var forced = false
+        if peer.bound {
+            while !peer.exited && DispatchTime.now() < limit { Thread.sleep(forTimeInterval:0.005) }
+            forced = !peer.exited
+            if forced {
+                peer.forceStop()
+                let end = DispatchTime.now() + .seconds(1)
+                while !peer.exited && DispatchTime.now() < end { Thread.sleep(forTimeInterval:0.01) }
+            }
+            if !peer.exited { fatalError = true }
+        } else if !unboundConfirmedDeadOrIdle {
+            fatalError = true
         }
-        var safe = peer.exited
+        if fatalError {
+            release(safe:false)
+            return .fatal
+        }
         // BUSY is returned before acquiring the lock. Never sweep a different host's live job.
-        if safe && !recovering && !swept && !busy {
-            let recovery = InferenceClient(recoveryOf:self)
-            do { try recovery.cleanBeforeRemoval(id:TrustedModels.ids[Int(model)-1]) }
-            catch { safe = false }
+        if !recovering && !swept && !busy {
+            let id = TrustedModels.ids[Int(model)-1]
+            for attempt in 0..<2 {
+                let recovery = InferenceClient(recoveryOf:self)
+                do {
+                    try recovery.cleanBeforeRemoval(id:id)
+                    break
+                } catch is FatalIsolation {
+                    release(safe:false)
+                    return .fatal
+                } catch let err as AIError where err.code == "ISOLATION" {
+                    release(safe:false)
+                    return .fatal
+                } catch {
+                    if attempt == 0 { Thread.sleep(forTimeInterval:0.05) }
+                }
+            }
         }
-        release(safe:safe)
-        return safe && !(swept && forced)
+        release(safe:true)
+        return (swept && forced) ? .transient : .ok
     }
     deinit { cancel() }
 }
@@ -783,11 +891,11 @@ final class LocalCoordinator {
                     value = try LocalRaster.runStep(frame:frame,pixels:pixels,step:step,index:index,
                                                     predict:input.model == nil ? nil:predict,check:check)
                 } catch let failure as LocalStepFailure {
-                    try frame.audit(failure.details,index:index,remove:remove,before:pixels,output:nil,failure:failure.code,check:check)
+                    try frame.audit(failure.details,index:index,step:step,before:pixels,output:nil,failure:failure.code,check:check)
                     try check()
                     try fail(failure.code,failure.details)
                 }
-                try frame.audit(value.details,index:index,remove:remove,before:pixels,output:value.output,failure:nil,check:check)
+                try frame.audit(value.details,index:index,step:step,before:pixels,output:value.output,failure:nil,check:check)
                 if pixels.rgba == value.output.pixels.rgba {
                     var d = value.details; d["reason"] = "noContext"
                     try fail("NO_CONTEXT",d)
@@ -1037,9 +1145,11 @@ extension LocalCoordinator {
 
 // The page receives counts and bounded, clipped rectangles only. Never forward a Vision object.
 private extension LocalFrame {
-    func audit(_ details:Object,index:Int,remove:Bool,before:LocalPixels,output:LocalOutput?,
+    func audit(_ details:Object,index:Int,step:Object,before:LocalPixels,output:LocalOutput?,
                failure:String?,check:LocalCheck) throws {
         let invalid = LocalFailure.error("ANALYSIS_FAILED")
+        let remove = step["task"] as? String == "remove"
+        let scratch = step["task"] as? String == "restore" && (step["params"] as? Object)?["mode"] as? String == "scratch"
         let w = before.width, h = before.height
         guard LocalResult.validSize(w,h),let target = targets[String(index)],let manual = targets["manual"] else { throw invalid }
         let n = w*h
@@ -1115,6 +1225,10 @@ private extension LocalFrame {
         }
         expected["autoFaceBoxes"] = Array(rows.prefix(32))
         expected["boxesTruncated"] = rows.count > 32
+        if let advisory = details["advisory"] {
+            guard scratch, editable > 0, advisory as? String == "adjacentContact" else { throw invalid }
+            expected["advisory"] = "adjacentContact"
+        }
         guard (overlap == 0) == rows.isEmpty,(rows.count > 32 || total >= overlap),
               try LocalSchema.canonical(expected) == LocalSchema.canonical(details) else { throw invalid }
     }

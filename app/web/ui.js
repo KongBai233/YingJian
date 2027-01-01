@@ -159,7 +159,14 @@
      window.AIUI?.leave(); clearInstructionLocal(); window.AIGenUI?.leave?.(); window.LocalTools?.invalidate();
     clearNative(p);
     discardColor(false);
+    const previous=p.idx;
+    const changes=p.log.slice(Math.min(previous,j)+1,Math.max(previous,j)+1);
+    const stickerEdit=changes.length===1&&!sameValue(window.StickersUI.list(p.log[previous].pro),window.StickersUI.list(p.log[j].pro));
+    const focusCanvas=document.activeElement?.dataset.f==='sticker-canvas';
+    if (stickerEdit) $('after').dataset.id='';
     p.idx = j; S.live = null; syncSlots(p, st(p).pro); refresh();
+    if (focusCanvas) stickerFocus('sticker-canvas');
+    if (stickerEdit) toast((j<previous?'已撤销：':'已重做：')+changes[0].name);
   }
   const undo = () => { if (colorTrial) { if (!colorTrial.applying) discardColor(); return; } const p = photo(); if (p) jump(p.idx - 1); };
   const redo = () => { if (colorTrial) { if (!colorTrial.applying) discardColor(); return; } const p = photo(); if (p) jump(p.idx + 1); };
@@ -265,6 +272,10 @@
     if (!dlg.open) dlg.showModal();
     if (onOpen) dlgCleanup = onOpen(dlg) || null;
     if (!dlg.contains(document.activeElement)) (dlg.querySelector('#dlgOk') || dlg.querySelector('button'))?.focus();
+  }
+  function offerCopyDialog(title,explanation,ok,accept) {
+    modal({title,body:html`<p>${explanation}</p>`,cancel:'返回',ok,
+      onOk:()=>accept,onOpen:d=>{d.querySelector('[data-close]')?.focus();}});
   }
   function closeDlg() { if (dlg.open) dlg.close(); }
   dlg.addEventListener('close', () => {
@@ -455,7 +466,7 @@
   }
 
   // 背景图源由原生授权管理。这里只保留当前工程的显示信息。
-  const backgrounds = new Map(), missingBackgrounds = new Map();
+  const backgrounds = new Map(), missingBackgrounds = new Map(), stickerAssets = new Map();
   function imageAsset(pro) {
     const cut = pro?.cutout;
     return cut?.enabled && cut.bgMode === 'image' ? cut.bgAsset : null;
@@ -672,8 +683,7 @@
     }
     function offerCopy() {
       if (!isCurrent() || readOnly() || S.busy) return;
-      modal({title:'另存工程副本',body:html`<p>${copyLocalText}</p>`,
-        cancel:'返回',ok:'另存副本…',onOk:()=>async()=>{
+      offerCopyDialog('另存工程副本',copyLocalText,'另存副本…',async()=>{
           if (!isCurrent() || readOnly()) return;
           clearTimeout(saveTimer);
           await busy('正在另存副本…',async()=>{
@@ -692,7 +702,7 @@
             printUI.update();renderPanel();status('已另存工程');
             toast('已另存副本，请在副本中重新预览。');
           });
-        },onOpen:d=>{d.querySelector('[data-close]')?.focus();}});
+        });
     }
     async function recover(b,idx,resultDigest) {
       try {
@@ -992,7 +1002,18 @@
     });
     panel.scrollTop=top;
   }
+  let stickerNoticeObserver;
+  function panelStickerNotice(panel,text) {
+    const notice=document.createElement('p');
+    notice.className='notice';
+    notice.textContent=text;
+    const insert=()=>{if (!panel.contains(notice)) panel.prepend(notice);};
+    insert();
+    stickerNoticeObserver=new MutationObserver(insert);
+    stickerNoticeObserver.observe(panel,{childList:true});
+  }
   function renderPanel(resetScroll) {
+    stickerNoticeObserver?.disconnect();
     ++styleMount;
     if (colorTrial && !colorCurrent(colorTrial)) discardColor(false);
     if (!styleTrial?.color) clearTrial();
@@ -1006,7 +1027,7 @@
     watermarkError='';
     if (guarded || S.mode !== 'pro' || !p || p.missing || p.pending) window.ProUI?.leave();
     if (guarded || S.mode !== 'portrait' || !p || p.missing || p.pending) window.PortraitUI?.leave();
-    if (guarded || S.mode !== 'layers' || !p || p.missing || p.pending) window.LayersUI?.leave();
+    if (S.mode !== 'layers' || !p || p.missing || p.pending) window.LayersUI?.leave();
     if (guarded || S.mode !== 'extend' || !p || p.missing || p.pending) window.ExtendUI?.leave?.();
     if (guarded || (S.mode !== 'layers' && S.mode !== 'extend') || !p || p.missing || p.pending) setBackdrop('none');
     if (guarded || S.mode !== 'ai' || !p || p.missing || p.pending) window.AIUI?.leave();
@@ -1025,7 +1046,7 @@
       return;
     }
     setHTML(panel, panelHTML());
-    if (guarded) {
+    if (guarded && S.mode !== 'layers') {
       panel.scrollTop = top;
       paint();
       return;
@@ -1082,8 +1103,12 @@
         backgrounds, missingBackgrounds, broken:()=>!!D.broken,
         importBackground:()=>pickBackground(null), relinkBackground:asset=>pickBackground(asset),
         openMaterials:()=>openMaterials('background'), initialCutout: materialCutout === p,
+        restricted:guarded?(hpGuardOn(p)?'高精度照片（HEIC、TIFF 或 RAW）可添加贴纸。局部图层和抠图换底暂不可用，也不会悄悄降为 8 位。':
+          '扩图后可编辑贴纸。请先关闭扩图，再使用局部图层或抠图换底。'):'',
+        stickers:stickerContext(p),initialSticker:materialStickerSelection,
       });
       materialCutout = null;
+      materialStickerSelection = null;
       panel.scrollTop = top;
       paint();
       return;
@@ -1150,16 +1175,19 @@
     }
     if (S.mode === 'local' && p && !p.missing && !p.pending && window.LocalTools) {
       mountLocal(panel,p,top);
+      if (window.StickersUI.list(st(p).pro).length)
+        panelStickerNotice(panel,'应用本地处理后，贴纸保留在处理前的历史步骤。可按 ⌘Z 返回。');
       paint();
       return;
     }
     if (S.mode === 'ai-gen' && p && !p.missing && !p.pending && window.AIGenUI) {
       const mountedIdx = p.idx, history = st(p), mountedEpoch = projectGen;
+      const stickers=window.StickersUI.list(history.pro);
       invalidateEffect();
       frameKey = '';
       window.AIGenUI.mount({
         panel, stage: $('stage'), photoEl: $('photo'), p,
-        state: clone({ ...st(p), pro: st(p).pro || {} }),
+        state: clone({...history,pro:window.StickersUI.withList(history.pro,[])}),
         baseIdx: mountedIdx, history, projectEpoch: mountedEpoch,
         openMaterials:()=>openMaterials('reference',true),
         analyze: () => analyzePhoto(p),
@@ -1171,10 +1199,12 @@
           p.analysisKey = null;
           p.analysisP = null;
           p.analysisPKey = null;
-          return commit(p, label, { ...st(p), v: v || YJ.zero(), pro: {generated: clone(generated)} });
+          return commit(p, label, { ...st(p), v: v || YJ.zero(), pro: window.StickersUI.withList({generated:clone(generated)},stickers) });
         },
         isCurrent: () => photo() === p && p.idx === mountedIdx && st(p) === history && projectGen === mountedEpoch && S.mode === 'ai-gen',
       });
+      if (stickers.length)
+        panelStickerNotice(panel,'贴纸会保留为独立图层。发送给生成模型的图像不含贴纸。');
       panel.scrollTop = top;
       paint();
       return;
@@ -2566,8 +2596,15 @@
           const rawNotes=FMT.exportPlan(blocked,E.format,E.icc).notes.filter(x=>x.id==='raw');
           const blockedNotes=blocked.filter(q=>!FMT.isRawPreview(q.meta)&&!q.pending)
             .map(q=>({level:'warn',text:q.name+' · '+issueFor(q)}));
-          setHTML(d.querySelector('#expFmtNotes'),[...plan.notes,...rawNotes,...blockedNotes]
-            .map(x=>html`<p class="fmt-note ${x.level}">${x.text}</p>`));
+          const stickers=eligible.reduce((total,q)=>total+window.StickersUI.list(st(q).pro).length,0);
+          const stickerNote=!stickers?'':E.format==='psd'?
+            `${stickers} 张贴纸各自保留为独立像素层，隐藏层仍保持隐藏，超出画面的部分不写入。`:
+            E.format==='tiff16'?'可见贴纸按 16 位与目标色彩空间合成。':
+              E.format==='jpeg'?'可见贴纸随成片合成，半透明边缘会与下方图像或填充底色混合。':'可见贴纸随成片合成，PNG 保留透明通道。';
+          setHTML(d.querySelector('#expFmtNotes'),[
+            ...[...plan.notes,...rawNotes,...blockedNotes].map(x=>html`<p class="fmt-note ${x.level}">${x.text}</p>`),
+            ...(stickerNote?[html`<p class="fmt-note">${stickerNote}</p>`]:[]),
+          ]);
           const ackBox = d.querySelector('#expAckBox');
           const reveal = ackBox.hidden && plan.needAck8;
           ackBox.hidden = !plan.needAck8;
@@ -2750,7 +2787,7 @@
     try{
       pause=true;
       if(activeWork)await activeWork;
-      if(S.busy)return false;
+      if(S.busy||materialTxn)return false;
       if(!D.legacy&&(!D.ready||D.broken))return false;
       clearInstructionLocal();
       window.LocalTools?.invalidate();
@@ -2860,6 +2897,11 @@
     backgrounds.clear(); missingBackgrounds.clear();
     for (const a of res.backgrounds || []) backgrounds.set(a.id,a);
     for (const a of res.missingBackgrounds || []) missingBackgrounds.set(a.id,a);
+    stickerAssets.clear();
+    for (const item of res.stickers || []) {
+      const a=window.StickersUI.asset(item);
+      if (a) stickerAssets.set(a.id,a);
+    }
     D.ready=false;clearTimeout(saveTimer);revision=written=0;savedState=raw??null;
     D.name=res.name||'自动保存';D.key=res.key;D.jobs=state.jobs;
     D.scope=state.scope||'all';$('scope').value=D.scope;
@@ -2911,7 +2953,7 @@
       <div class="row deepRow"><button data-project="new">新建</button><button data-project="open">打开…</button>
       <button data-project="saveProjectAs" ${S.photos.length?'':'disabled'}>另存为…</button>
       <button data-project="portableProject" ${S.photos.length?'':'disabled'}>导出可携带工程…</button></div>
-      <p class="muted">本地工程自动保存编辑与历史。可携带工程包含照片和历史中引用的背景原图，请留意磁盘空间和隐私。</p>
+      <p class="muted">本地工程自动保存编辑与历史。可携带工程包含照片、历史引用的背景和已清洗的贴纸，请留意磁盘空间和隐私。</p>
       ${missingBackgrounds.size ? html`<h3>缺失的引用图片（背景、换装或水印）</h3>${Array.from(missingBackgrounds.values(),a=>html`<button class="recent" data-project="relinkBackground" data-bg-id="${a.id}">重新定位 · ${a.name}</button>`)}` : ''}
       <h3>最近打开</h3>${recent.map((r,i)=>html`<button class="recent" data-recent="${i}">${r.name} ${r.key===D.key?' · 当前':''}</button>`)}
       ${photo()?html`<hr><button data-project="relink">重新定位当前原件…</button>`:''}`,
@@ -3390,12 +3432,147 @@
       materialTxn = false;
     }
   }
-  let materialCutout = null;
-  function openMaterials(kind='all',referenceMount) {
-    const p = photo();
-    const target = eligible(p) ? {p,step:st(p),log:p.log,binding:bindingFor(p)} : null;
-    window.MaterialsUI.open({kind,applyReady:!!target,
+  let materialCutout = null, materialStickerSelection = null;
+  const materialTarget = p => eligible(p) ? {p,step:st(p),log:p.log,binding:bindingFor(p)} : null;
+  function stickerBlock(p,adding,replacement=false,checkBusy=true) {
+    if (D.broken) return '当前工程无法编辑。请修复或打开其他工程。';
+    if (!D.ready||D.legacy) return '请先在「工程」中打开或新建工程。';
+    if (!eligible(p)) return '请先打开一张可编辑的照片。';
+    if (st(p).pro?.localResult?.lockAsset) return '这一步含持久保护区。请撤销到前一步再编辑贴纸。';
+    if (p.localDamage?.has(st(p))) return '本地处理结果不可用。请撤销到可用步骤。';
+    if (checkBusy&&(S.busy||activeWork||materialTxn)) return '请先完成或取消当前操作。';
+    if (S.live||colorTrial||styleTrial||window.LocalTools?.hasTicket()||
+        document.querySelector('[data-f="ai-apply"],.ai-gen-preview')) return '请先应用或取消当前预览，再编辑贴纸。';
+    if (adding&&!replacement&&window.StickersUI.list(st(p).pro).length>=window.StickersUI.MAX)
+      return '每张照片最多 32 张贴纸。删除不需要的贴纸后可继续添加。';
+    return '';
+  }
+  const stickerFocus = key => (key==='sticker-canvas'?$('photo'):$('panel'))
+    .querySelector(`[data-f="${CSS.escape(key)}"]:not([disabled])`)?.focus({preventScroll:true});
+  function stickerContext(p) {
+    const target=materialTarget(p);
+    const step=st(p),pro=step.pro||{};
+    return {
+      assets:stickerAssets,after:$('after'),
+      precision:hpOn(p)?`${p.meta.bitDepth===16?'16 位、':''}${p.meta.space.label||'原片色彩空间'}`:'',
+      canShow:()=>photo()===p&&S.mode==='layers'&&S.view==='after'&&!S.hold,
+      frameReady:()=>$('after').dataset.id===p.id&&!$('effect').classList.contains('stale'),
+      block:(adding,checkBusy)=>stickerBlock(p,adding,false,checkBusy),
+      open:replace=>openMaterials('sticker',false,replace),
+      commit(label,next,key) {
+        if (!colorBound(target)||stickerBlock(p,false)||sameValue(pro,next)) return false;
+        $('after').dataset.id='';
+        const changed=commit(p,label,{...step,pro:next});
+        if (changed&&key) stickerFocus(key);
+        if (changed) toast(label+'。按 ⌘Z 可撤销。');
+        return changed;
+      },
+      repeatKey(init) {
+        $('photo').querySelector('[data-f="sticker-canvas"]')?.dispatchEvent(new KeyboardEvent('keydown',{...init,bubbles:true}));
+      },
+      async previewWithout(id,active) {
+        const next=window.StickersUI.withList(pro,window.StickersUI.list(pro).filter(item=>item.id!==id));
+        const check=()=>{if (!active()||!colorBound(target)) throw Error('贴纸预览已更新。');};
+        const res=await requestPreview({id:p.id,v:step.v,pro:next,...(usePreviewOptions(next)?previewOptions():{})},check);
+        check();
+        if (res?.ok===false||res?.bgMissing||!previewImageSource(res?.src)) throw Error('贴纸预览失败。');
+        return res.src;
+      },
+    };
+  }
+  const previewImageSource = src => typeof src==='string'&&/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(src);
+  async function applyMaterialSticker(target,source,replacement) {
+    const {p,binding,step}=target;
+    const tools=window.StickersUI;
+    const reason=stickerBlock(p,true,replacement);
+    if (reason) throw Error(reason);
+    const items=tools.list(step.pro);
+    const old=replacement&&items.find(item=>item.id===replacement);
+    if (replacement&&!old) throw Error('当前贴纸已改变，请重新选择。');
+    const check=()=>{
+      if (!colorBound(target)) throw Error('当前照片已切换，未添加贴纸。');
+    };
+    check();
+    materialTxn=true;
+    clearTimeout(saveTimer);
+    let receipt,accepted=false;
+    try {
+      // A staged native receipt excludes autosave. Finish any in-flight save first.
+      if (saving) await saving;
+      check();
+      const result=await YJ.call('materialSticker',{...binding,...source});
+      receipt=result?.receipt;
+      check();
+      if (result?.cancelled) return false;
+      if (result?.code==='COPY_REQUIRED') return ()=>offerStickerCopy(target,source,replacement);
+      if (result?.ok!==true) {
+        if (result?.code==='CHANGED') throw Error('贴纸文件已变更，请刷新目录后再试。');
+        throw Error(result?.message||'无法读取这张贴纸，请重新选择。');
+      }
+      const a=tools.asset(result.asset);
+      if (!a||!tools.receiptID.test(receipt)) throw Error('贴纸登记未通过核对。');
+      const item=old?{...old,assetId:a.id,sha256:a.sha256,width:a.width,height:a.height}:tools.newItem(a,items);
+      const pro=tools.withList(step.pro,old?items.map(row=>row===old?item:row):[...items,item]);
+      const next={v:step.v,layer:step.layer,pro};
+      const label=old?'替换贴纸图片':'添加贴纸 · '+item.name;
+      const preview=await requestPreview({id:p.id,v:step.v,pro,...(usePreviewOptions(pro)?previewOptions():{})},check);
+      if (preview?.ok===false||preview?.bgMissing||!previewImageSource(preview?.src)) throw Error('贴纸预览失败。');
+      const image=new Image();image.src=preview.src;await image.decode();
+      check();
+      await colorOp('checkColorState',{state:snapshot({candidate:{p,next,label}})});
+      check();
+      await colorOp('materialFinish',{...binding,receipt,accept:true});
+      check();
+      stickerAssets.set(a.id,a);
+      $('after').dataset.id='';
+      S.mode='layers';S.view='after';S.hold=false;materialStickerSelection=item.id;
+      if (!commit(p,label,next)) throw Error('未能提交贴纸。');
+      accepted=true;
+      toast(old?'已替换贴纸。':`已添加「${item.name}」。可在画面上拖动、缩放和旋转。`);
+      return true;
+    } finally {
+      if (typeof receipt==='string'&&!accepted) {
+        try { await window.MaterialsUI.op('materialFinish',{...binding,receipt,accept:false}); } catch {}
+      }
+      materialTxn=false;
+      if (written<revision) {
+        clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(()=>{}),240);
+      }
+    }
+  }
+  function offerStickerCopy(target,source,replacement) {
+    if (!colorBound(target)||stickerBlock(target.p,true,replacement)) return;
+    offerCopyDialog('先另存副本再添加贴纸',
+      '旧版影简（0.3.0–0.8.4）无法打开含贴纸的工程。请先另存工程副本，贴纸只会写入副本。',
+      '另存副本并添加…',async()=>{
+        if (!colorBound(target)||stickerBlock(target.p,true,replacement)) return;
+        clearTimeout(saveTimer);
+        const copied=await busy('正在另存副本…',async()=>{
+          if (saving) await saving;
+          if (!colorBound(target)) return false;
+          const state=snapshot(),res=await YJ.call('saveProjectAs',{state});
+          if (res?.cancelled) return false;
+          if (!res?.key||res.key===D.key) throw Error('未能创建不同位置的工程副本。');
+          projectGen++;
+          D.key=res.key;D.name=res.name;written=revision;savedState=state;
+          printUI.update();status('已另存工程');
+          return true;
+        });
+        if (!copied) {toast('未添加贴纸，原工程未改动。');return;}
+        try {
+          const applied=await applyMaterialSticker(materialTarget(target.p),source,replacement);
+          if (applied!==true) throw Error('请在副本中重新选择贴纸。');
+          stickerFocus('sticker-name-'+(replacement||window.StickersUI.list(st(target.p).pro).at(-1).id));
+          toast('已另存副本并添加贴纸。');
+        } catch (e) {toast('工程副本已创建，但贴纸未能添加：'+e.message);}
+      });
+  }
+  function openMaterials(kind='all',referenceMount,replacement) {
+    const p = photo(),target=materialTarget(p);
+    window.MaterialsUI.open({kind,applyReady:!!target,replaceSticker:!!replacement,
       blockReason:kind => {
+        if (kind==='sticker') return stickerBlock(p,true,replacement);
+        if (replacement) return '请选择透明 PNG 贴纸。';
         if (D.broken) return '当前工程无法编辑。请修复或打开其他工程。';
         if (!target) return '请先打开一张可编辑的照片。';
         if (precisionColor(p) && kind === 'cube') return '高精度照片不能套用 3D LUT。';
@@ -3403,7 +3580,13 @@
         if (kind === 'background' && target.step.pro?.expand?.enabled) return '请先关闭扩图后再换底。';
         return '';
       },
-      onClose:used => { if (!used && referenceMount) window.AIGenUI?.discardMaterialReference(); },
+      onClose:used => {
+        if (!used && referenceMount) window.AIGenUI?.discardMaterialReference();
+        if (used&&target&&photo()===p&&st(p)!==target.step&&S.mode==='layers') {
+          const id=replacement||window.StickersUI.list(st(p).pro).at(-1)?.id;
+          if (id) stickerFocus('sticker-name-'+id);
+        }
+      },
       consume:async (source,intent) => {
         if (intent === 'import') {
           const look = await materialLook(source,false);
@@ -3414,6 +3597,7 @@
           return true;
         }
         if (!target || !colorBound(target)) throw Error('当前照片不可编辑，请重新选择。');
+        if (source.kind==='sticker') return applyMaterialSticker(target,source,replacement);
         if (source.kind === 'background') {
           discardColor();
           return applyMaterialBackground(target,source);

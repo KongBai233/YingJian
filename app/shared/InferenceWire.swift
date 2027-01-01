@@ -4,7 +4,7 @@ import Foundation
     @objc(exchange:reply:) func exchange(_ message: Data, reply: @escaping (Data) -> Void)
 }
 enum YJWire {
-    static let service = "local.yingjian.editor.stage8b3.inference"
+    static let service = "local.yingjian.editor.stage9b1.inference"
     // v2 terminal replies certify that the job has drained and released the workspace lock.
     static let version: UInt8 = 2
     static let headerBytes = 32
